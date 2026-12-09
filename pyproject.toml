@@ -1,6 +1,6 @@
 [project]
 name = "TakGroq"
-version = "1.0.1"
+version = "1.0.2"
 description = "TakGroq — a private Groq AI chat app for Android built with Flet: your own API key, local chat history, editable messages, system prompt and ChatGPT-style personalization."
 requires-python = ">=3.11"
 dependencies = [

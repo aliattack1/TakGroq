@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator, Optional
 import flet as ft
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -141,6 +141,23 @@ class Msg:
 
 
 @dataclass
+class Folder:
+    """A user-created project/folder chats can be grouped into."""
+    id: str
+    name: str
+    created: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "name": self.name, "created": self.created}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Folder":
+        return cls(id=str(d.get("id") or uuid.uuid4().hex),
+                   name=str(d.get("name") or "Folder"),
+                   created=float(d.get("created") or 0))
+
+
+@dataclass
 class Chat:
     id: str
     title: str
@@ -149,12 +166,14 @@ class Chat:
     messages: list[Msg] = field(default_factory=list)
     system_prompt: str = ""          # per-chat override; "" = use global prompt
     pinned: bool = False
+    folder_id: str = ""              # "" = no folder
 
     def to_dict(self) -> dict:
         return {"id": self.id, "title": self.title, "created": self.created,
                 "updated": self.updated,
                 "messages": [m.to_dict() for m in self.messages],
-                "system_prompt": self.system_prompt, "pinned": self.pinned}
+                "system_prompt": self.system_prompt, "pinned": self.pinned,
+                "folder_id": self.folder_id}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Chat":
@@ -167,6 +186,7 @@ class Chat:
                       if isinstance(m, Msg)],
             system_prompt=str(d.get("system_prompt") or ""),
             pinned=bool(d.get("pinned")),
+            folder_id=str(d.get("folder_id") or ""),
         )
 
 
@@ -239,7 +259,48 @@ class Store:
         self.chats_dir = self.dir / "chats"
         self.chats_dir.mkdir(parents=True, exist_ok=True)
         self.prefs_path = self.dir / "prefs.json"
+        self.folders_path = self.dir / "folders.json"
         self._cache: dict[str, Chat] = {}
+
+    # ---------------------------------------------------------- folders
+    def load_folders(self) -> list[Folder]:
+        try:
+            raw = json.loads(self.folders_path.read_text("utf-8"))
+            items = raw if isinstance(raw, list) else raw.get("folders", [])
+            out = [Folder.from_dict(x) for x in items if isinstance(x, dict)]
+        except (OSError, ValueError, TypeError):
+            out = []
+        out.sort(key=lambda f: f.name.lower())
+        return out
+
+    def save_folders(self, folders: list[Folder]) -> None:
+        self._save(self.folders_path,
+                   json.dumps({"folders": [f.to_dict() for f in folders]},
+                              ensure_ascii=False, indent=1))
+
+    def create_folder(self, name: str) -> Folder:
+        name = (name or "").strip() or "New folder"
+        folders = self.load_folders()
+        folder = Folder(id=uuid.uuid4().hex, name=name)
+        folders.append(folder)
+        self.save_folders(folders)
+        return folder
+
+    def rename_folder(self, fid: str, name: str) -> None:
+        folders = self.load_folders()
+        for f in folders:
+            if f.id == fid:
+                f.name = (name or "").strip() or f.name
+        self.save_folders(folders)
+
+    def delete_folder(self, fid: str) -> None:
+        """Delete a folder; its chats move back to 'All chats' (folder_id='')."""
+        folders = self.load_folders()
+        self.save_folders([f for f in folders if f.id != fid])
+        for c in self.list_chats():
+            if c.folder_id == fid:
+                c.folder_id = ""
+                self.save_chat(c)
 
     def load_prefs(self) -> Prefs:
         try:
@@ -278,23 +339,34 @@ class Store:
         except FileNotFoundError:
             pass
 
-    def list_chats(self) -> list[Chat]:
-        """Chat summaries (no messages) sorted pinned-first, newest-updated-first."""
+    def list_chats(self, folder_id: str = "") -> list[Chat]:
+        """Chat summaries (no messages), optionally filtered by folder
+        ("" = all chats). Sorted pinned-first, newest-updated-first."""
         out: list[Chat] = []
         for f in self.chats_dir.glob("*.json"):
             try:
                 d = json.loads(f.read_text("utf-8"))
+                fid = str(d.get("folder_id") or "")
+                if folder_id and fid != folder_id:
+                    continue
                 c = Chat(id=str(d.get("id") or f.stem),
                          title=str(d.get("title") or "New chat"),
                          created=float(d.get("created") or 0),
                          updated=float(d.get("updated") or 0),
                          system_prompt=str(d.get("system_prompt") or ""),
-                         pinned=bool(d.get("pinned")))
+                         pinned=bool(d.get("pinned")),
+                         folder_id=fid)
                 out.append(c)
             except (OSError, ValueError, TypeError):
                 continue
         out.sort(key=lambda c: (not c.pinned, -c.updated))
         return out
+
+    def chat_folder_name(self, folder_id: str) -> str:
+        for f in self.load_folders():
+            if f.id == folder_id:
+                return f.name
+        return ""
 
     def export_markdown(self, chat: Chat) -> str:
         lines = [f"# {chat.title}", ""]
@@ -522,11 +594,51 @@ async def groq_stream_chat(
 
 
 # ================================================================== UI helpers
+def _current_page() -> "ft.Page":
+    """The page object for clipboard/url helpers inside module-level widgets."""
+    return _PAGE_REF[0] if _PAGE_REF[0] is not None else None
+
+
+_PAGE_REF: list = [None]   # set by TakApp.__init__ (module-level singleton)
+
 def toast(page: ft.Page, msg: str, error: bool = False) -> None:
     page.show_dialog(ft.SnackBar(
         content=ft.Text(msg),
         bgcolor=ft.Colors.ERROR_CONTAINER if error else None,
     ))
+
+
+def _code_style_sheet(dark: bool):
+    """Code blocks that match the app theme with readable contrast (WCAG >= 4.5:1).
+    Dark theme: deep navy surface + light text (no more white blocks).
+    Light theme: neutral grey surface + dark text."""
+    from flet.controls.core.markdown import MarkdownStyleSheet
+    if dark:
+        bg, fg = "#0A1017", "#D8E2EC"
+        border = "#1E2833"
+    else:
+        bg, fg = "#F0F2F5", "#1A2330"
+        border = "#D5DAE1"
+    return MarkdownStyleSheet(
+        code_text_style=ft.TextStyle(font_family="monospace", size=13, color=fg),
+        codeblock_decoration=ft.BoxDecoration(
+            bgcolor=bg,
+            border=ft.Border.all(1, border),
+            border_radius=ft.BorderRadius.all(10),
+        ),
+        codeblock_padding=ft.Padding.all(12),
+        blockquote_decoration=ft.BoxDecoration(
+            bgcolor=ft.Colors.with_opacity(0.06, ft.Colors.SECONDARY),
+            border=ft.Border.only(left=ft.BorderSide(3, ft.Colors.SECONDARY)),
+            border_radius=ft.BorderRadius.all(6),
+        ),
+    )
+
+
+def _code_theme(dark: bool):
+    """Syntax-highlight palette matching the bubble theme (contrast-aware)."""
+    return (ft.MarkdownCodeTheme.ATOM_ONE_DARK if dark
+            else ft.MarkdownCodeTheme.GITHUB)
 
 
 async def copy_text(page: ft.Page, text: str) -> None:
@@ -658,20 +770,81 @@ import flet as ft
 
 
 # ============================================================ message bubble
+def _fmt_ts(ts: float) -> str:
+    """Short local timestamp for a bubble: HH:MM (or yesterday's date)."""
+    try:
+        t = time.localtime(ts or 0)
+        now = time.localtime()
+        if t.tm_year == now.tm_year and t.tm_yday == now.tm_yday:
+            return time.strftime("%H:%M", t)
+        return time.strftime("%b %d", t)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
-                   on_edit=None, on_copy=None, on_retry=None, on_delete=None) -> ft.Container:
+                   on_edit=None, on_copy=None, on_retry=None, on_delete=None,
+                   editing: bool = False, on_edit_save=None, on_edit_cancel=None,
+                   edit_value: str = "", on_edit_change=None) -> ft.Control:
     """One chat bubble. User = right-aligned orange tint; AI = left card with
-    model chip. The trailing ⋮ menu gives Edit / Copy / Retry / Delete."""
+    model chip. The trailing ⋮ menu gives Edit / Copy / Retry / Delete.
+    editing=True swaps the bubble body for an in-place editor."""
     is_user = msg.role == "user"
     err_color = ft.Colors.ERROR_CONTAINER if msg.error else None
+
+    # ---- in-place edit mode (ChatGPT-style: the editor replaces the bubble)
+    if editing:
+        edit_field = ft.TextField(
+            value=edit_value if edit_value is not None else msg.content,
+            multiline=True, min_lines=3, max_lines=10,
+            border_radius=R_FIELD, filled=True, autofocus=True,
+            content_padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+            on_change=(lambda e: on_edit_change(e.control.value)) if on_edit_change else None,
+            on_submit=lambda e: on_edit_save() if on_edit_save else None,
+        )
+        save_btn = ft.FilledButton(
+            content=ft.Text("Save", weight=ft.FontWeight.W_600, size=13),
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+            on_click=lambda e: on_edit_save() if on_edit_save else None,
+        )
+        cancel_btn = ft.OutlinedButton(
+            content=ft.Text("Cancel", size=13),
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+            on_click=lambda e: on_edit_cancel() if on_edit_cancel else None,
+        )
+        editor = ft.Column([edit_field,
+                            ft.Row([cancel_btn, save_btn], spacing=8,
+                                   alignment=ft.MainAxisAlignment.END)],
+                           spacing=10)
+        bubble = ft.Container(
+            content=editor,
+            padding=ft.Padding.all(12),
+            bgcolor=(ft.Colors.with_opacity(0.20, ACCENT) if is_user
+                     else ft.Colors.SURFACE_CONTAINER_HIGH if dark
+                     else ft.Colors.SURFACE_CONTAINER_HIGHEST),
+            border_radius=ft.BorderRadius.all(R_BUBBLE),
+            border=ft.Border.all(1.5, ACCENT if dark else ACCENT_DARK),
+            animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
+        )
+        return ft.Row(
+            controls=[bubble],
+            alignment=ft.MainAxisAlignment.END if is_user else ft.MainAxisAlignment.START,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
 
     body_md = ft.Markdown(
         msg.content if msg.content.strip() else ("▌" if streaming else ""),
         selectable=True,
         extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-        code_theme=ft.MarkdownCodeTheme.GITHUB,
-        shrink_wrap=True,
-        fit_content=True,
+        code_theme=_code_theme(dark),
+        code_style_sheet=_code_style_sheet(dark),
+        soft_line_break=True,
+        on_tap_link=lambda e: asyncio.ensure_future(open_url(_current_page(), e.data)),
+        # flet defaults shrink_wrap/fit_content to True, which stops long and
+        # unbroken lines from wrapping — AI replies overflowed the screen
+        # (v1.0.1 bug). False makes the Markdown wrap inside the bubble.
+        shrink_wrap=False,
+        fit_content=False,
     )
 
     chips: list[ft.Control] = []
@@ -689,6 +862,29 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             padding=ft.Padding.symmetric(horizontal=8, vertical=3),
             bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE),
             border_radius=8,
+        ))
+
+    # copy button for fenced code blocks (one per block, via the ⋮-free chip row)
+    code_blocks = re.findall(r"```[\w+#-]*\n(.*?)```", msg.content, re.S)
+
+    def _copy_code(code: str):
+        async def _cp(_e=None):
+            await copy_text(_current_page(), code.rstrip("\n"))
+        return _cp
+
+    for i, code in enumerate(code_blocks):
+        chips.append(ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.CODE, size=10, color=ft.Colors.ON_SECONDARY_CONTAINER),
+                ft.Text(f"Copy code {i + 1}" if len(code_blocks) > 1 else "Copy code",
+                        size=10, color=ft.Colors.ON_SECONDARY_CONTAINER,
+                        weight=ft.FontWeight.W_500),
+            ], spacing=4),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            bgcolor=ft.Colors.with_opacity(0.12, CYAN if dark else CYAN_DARK),
+            border_radius=8,
+            ink=True,
+            on_click=_copy_code(code),
         ))
 
     def _act(icon, label, cb):
@@ -710,9 +906,17 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         items=menu_items,
     )
 
+    # meta row as a WRAPPING Row: at phone-portrait widths a plain Row with
+    # timestamp + model chip + edited chip + copy-code chips + menu would
+    # overflow the bubble (Flutter paints a striped overflow banner).
+    # wrap=True flows the chips onto extra lines instead.
     meta_row = ft.Row(
-        controls=chips + [ft.Container(expand=True), actions_menu],
-        spacing=6,
+        controls=[_fmt_ts(msg.ts) and ft.Container(
+            content=ft.Text(_fmt_ts(msg.ts), size=10, color=ft.Colors.ON_SURFACE_VARIANT),
+            padding=ft.Padding.symmetric(horizontal=6, vertical=3),
+        )] + chips + [actions_menu],
+        spacing=6, run_spacing=4, wrap=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
     bubble = ft.Container(
@@ -726,14 +930,25 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
     )
 
-    # Wrap in a Row (NOT expand=True): ListView children get UNBOUNDED height,
-    # and expand=True inside an unbounded parent makes Flutter layout fail and
-    # paint gray placeholder squares — the bug seen in v1.0.0. A Row gives the
-    # bubble its intrinsic width; MainAxisAlignment pushes it to the right edge
-    # for user messages.
+    # HORIZONTAL expand inside a Row is safe (Rows give children bounded
+    # width); it was VERTICAL expand in the unbounded-height ListView that
+    # caused v1.0.0's gray squares. A horizontally-expanding bubble gets a
+    # hard width bound, which forces the Markdown (a scrollable widget) to
+    # WRAP its text instead of measuring an unbounded intrinsic width and
+    # painting the text off-screen — the portrait-mode "text disappears /
+    # doesn't wrap" bug seen at widths below ~800px.
+    # User bubbles: cap at 75% so the right edge keeps a visible gutter
+    # (chat-UX rule); AI bubbles: full width for readability.
+    if is_user:
+        bubble.expand = 3
+        return ft.Row(
+            controls=[ft.Container(expand=1), bubble],
+            spacing=0,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+    bubble.expand = True
     return ft.Row(
         controls=[bubble],
-        alignment=ft.MainAxisAlignment.END if is_user else ft.MainAxisAlignment.START,
         vertical_alignment=ft.CrossAxisAlignment.START,
     )
 
@@ -752,6 +967,9 @@ class ChatScreen:
         self.streaming = False
         self.stop_event: Optional[asyncio.Event] = None
         self._last_paint = 0.0
+        # in-place editing state (ChatGPT-style): which msg is being edited
+        self.editing_msg: Optional[Msg] = None
+        self.edit_draft: str = ""
 
         self.composer = ft.TextField(
             hint_text="Message TakGroq…",
@@ -772,19 +990,60 @@ class ChatScreen:
             style=ft.ButtonStyle(shape=ft.CircleBorder()),
             on_click=lambda e: self.stop(),
         )
-        self.msgs_view = ft.ListView(spacing=4, padding=ft.Padding.symmetric(vertical=8, horizontal=12), expand=True, auto_scroll=True)
+        # jump-to-latest button: sits at the left of the composer row;
+        # hidden while we're already at the bottom
+        self.jump_btn = ft.IconButton(
+            icon=ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+            icon_color=ft.Colors.ON_SURFACE_VARIANT,
+            tooltip="Jump to latest", visible=False,
+            style=ft.ButtonStyle(shape=ft.CircleBorder(),
+                                 side=ft.BorderSide(1, ft.Colors.with_opacity(0.12, ft.Colors.OUTLINE))),
+            on_click=lambda e: self._scroll_bottom(),
+        )
+        self.msgs_view = ft.ListView(
+            spacing=4, padding=ft.Padding.symmetric(vertical=8, horizontal=12),
+            expand=True, auto_scroll=True,
+            on_scroll=lambda e: self._on_scroll(e),
+        )
         self.rebuild()
+
+    def _on_scroll(self, e) -> None:
+        """Show the jump-to-bottom pill when the user is away from the bottom."""
+        try:
+            offset = float(getattr(e, "offset", 0) or 0)
+            max_off = float(getattr(e, "max_scroll_extent", 0) or 0)
+            at_bottom = max_off <= 0 or offset >= max_off - 400
+            if self.jump_btn.visible == at_bottom:
+                self.jump_btn.visible = not at_bottom
+                self.page.update()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------ rendering
     def rebuild(self) -> None:
         self.msgs_view.controls = [
-            message_bubble(m, self.app.dark,
-                           on_edit=self.edit_msg, on_copy=self.copy_msg,
-                           on_retry=self.retry_msg, on_delete=self.delete_msg)
-            for m in self.chat.messages
+            self._render_msg(m) for m in self.chat.messages
         ]
         if not self.chat.messages:
             self.msgs_view.controls = [self._empty_state()]
+
+    def _render_msg(self, m: Msg) -> ft.Control:
+        is_editing = (self.editing_msg is not None and m is self.editing_msg)
+        return message_bubble(
+            m, self.app.dark,
+            streaming=self.streaming and m is self.chat.messages[-1],
+            on_edit=self.edit_msg, on_copy=self.copy_msg,
+            on_retry=self.retry_msg, on_delete=self.delete_msg,
+            editing=is_editing,
+            on_edit_save=self._save_edit if is_editing else None,
+            on_edit_cancel=self._cancel_edit if is_editing else None,
+            edit_value=self.edit_draft if is_editing else "",
+            on_edit_change=(lambda v: self._set_draft(v)) if is_editing else None,
+        )
+
+    def _set_draft(self, v: str) -> None:
+        self.edit_draft = v
 
     def _empty_state(self) -> ft.Control:
         pers = personalization_summary(self.prefs)
@@ -910,10 +1169,7 @@ class ChatScreen:
             return
         self._last_paint = now
         if self.msgs_view.controls and self.chat.messages:
-            self.msgs_view.controls[-1] = message_bubble(
-                ai_msg, self.app.dark, streaming=True,
-                on_edit=self.edit_msg, on_copy=self.copy_msg,
-                on_retry=self.retry_msg, on_delete=self.delete_msg)
+            self.msgs_view.controls[-1] = self._render_msg(ai_msg)
         self.page.update()
 
     def _set_busy(self, busy: bool) -> None:
@@ -936,25 +1192,51 @@ class ChatScreen:
 
     # ------------------------------------------------------------ actions
     async def edit_msg(self, msg: Msg) -> None:
-        """Edit any message — user OR AI. Saves the new text; editing does not
-        auto-regenerate (the user can then tap Retry on the AI bubble)."""
-        prompt_dialog(
-            self.page,
-            "Edit message",
-            label="Edited text",
-            value=msg.content,
-            on_ok=lambda new: self._apply_edit(msg, new),
-        )
+        """ChatGPT-style in-place edit: the bubble swaps to an editor with
+        Save / Cancel (no tiny dialog)."""
+        if self.streaming:
+            toast(self.page, "Wait for the current reply to finish", error=True)
+            return
+        self.editing_msg = msg
+        self.edit_draft = msg.content
+        self.rebuild()
+        self._scroll_bottom()
+        self.page.update()
 
-    def _apply_edit(self, msg: Msg, new: str) -> None:
-        if not new or new == msg.content:
+    def _cancel_edit(self) -> None:
+        self.editing_msg = None
+        self.edit_draft = ""
+        self.rebuild()
+        self.page.update()
+
+    async def _save_edit(self) -> None:
+        """Apply the in-place edit. User messages: truncate the conversation
+        after them and regenerate (ChatGPT behavior). AI messages: keep the
+        edited text (user can then tap Retry to regenerate)."""
+        msg = self.editing_msg
+        new = (self.edit_draft or "").strip()
+        self.editing_msg = None
+        self.edit_draft = ""
+        if msg is None or not new or new == msg.content:
+            self.rebuild()
+            self.page.update()
             return
         msg.content = new
         msg.edited = True
-        self.store.save_chat(self.chat)
-        self.rebuild()
-        self.app.refresh_chat_list()
-        self.page.update()
+        if msg.role == "user":
+            # drop everything after the edited user message, then regenerate
+            idx = next((i for i, m in enumerate(self.chat.messages) if m is msg), None)
+            if idx is not None:
+                self.chat.messages = self.chat.messages[:idx + 1]
+            self.store.save_chat(self.chat)
+            self.rebuild()
+            self.page.update()
+            self._regenerate()
+        else:
+            self.store.save_chat(self.chat)
+            self.rebuild()
+            self.app.refresh_chat_list()
+            self.page.update()
 
     async def copy_msg(self, msg: Msg) -> None:
         await copy_text(self.page, msg.content)
@@ -1014,15 +1296,111 @@ def personalization_summary(prefs) -> str:
 
 
 def build_chats_page(app: "TakApp") -> ft.Control:
-    """History: all local chats, pinned first, newest first."""
+    """History: all local chats, pinned first, newest first. Chats can be
+    grouped into user-created folders/projects via the filter chips row."""
     page = app.page
     dark = app.dark
+    folders = app.store.load_folders()
+    cur_folder = getattr(app, "current_folder", "")
 
     async def _new_chat():
-        chat = Chat(id=uuid.uuid4().hex, title="", created=time.time(), updated=time.time())
+        chat = Chat(id=uuid.uuid4().hex, title="", created=time.time(), updated=time.time(),
+                    folder_id=cur_folder)
         app.store.save_chat(chat)
         await app.open_chat(chat)
 
+    # ---------------------------------------------------------- folder chips
+    def _select_folder(fid: str):
+        app.current_folder = fid
+        app.rebuild_current_view()
+
+    def _new_folder():
+        prompt_dialog(page, "New folder", label="Folder name",
+                      ok_text="Create", on_ok=lambda name: _do_new_folder(name))
+
+    def _do_new_folder(name: str):
+        if not (name or "").strip():
+            return
+        folder = app.store.create_folder(name)
+        app.current_folder = folder.id
+        app.rebuild_current_view()
+
+    def _manage_folder(fid: str):
+        folder = next((f for f in folders if f.id == fid), None)
+        if not folder:
+            return
+        n = len(app.store.list_chats(fid))
+
+        def _rename():
+            prompt_dialog(page, "Rename folder", label="Folder name", value=folder.name,
+                          ok_text="Rename", on_ok=lambda nm: _do_rename(fid, nm))
+
+        def _do_rename(f_, nm):
+            app.store.rename_folder(f_, nm)
+            app.rebuild_current_view()
+
+        def _delete():
+            confirm_dialog(page, "Delete folder?",
+                           f"\"{folder.name}\" will be deleted. Its {n} chat(s) "
+                           "move back to All chats.", yes_text="Delete",
+                           on_yes=lambda: _do_delete_folder(fid))
+
+        def _do_delete_folder(f_):
+            app.store.delete_folder(f_)
+            if app.current_folder == f_:
+                app.current_folder = ""
+            app.rebuild_current_view()
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Row([ft.Icon(ft.Icons.FOLDER, color=ACCENT if dark else ACCENT_DARK, size=22),
+                          ft.Text(folder.name, weight=ft.FontWeight.W_600)], spacing=8),
+            content=ft.Text(f"{n} chat(s) in this folder.", size=13,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+            actions=[
+                ft.TextButton(content=ft.Text("Delete"), on_click=lambda e: _delete()),
+                ft.TextButton(content=ft.Text("Rename"), on_click=lambda e: _rename()),
+                ft.FilledButton(content=ft.Text("Close"),
+                                on_click=lambda e: page.pop_dialog()),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        page.show_dialog(dlg)
+
+    def _chip(label: str, fid: str, icon=None, selected: bool = False,
+              on_click=None, on_long_press=None) -> ft.Container:
+        icon_color = "#FFFFFF" if selected else (ACCENT if dark else ACCENT_DARK)
+        bg = (ACCENT if dark else ACCENT_DARK) if selected else (
+            ft.Colors.SURFACE_CONTAINER_HIGH if dark else ft.Colors.SURFACE_CONTAINER_HIGHEST)
+        row = [ft.Icon(icon, size=14, color=icon_color)] if icon else []
+        row.append(ft.Text(label, size=12, weight=ft.FontWeight.W_600 if selected else ft.FontWeight.W_500,
+                           color=ft.Colors.ON_SURFACE if selected else ft.Colors.ON_SURFACE_VARIANT))
+        return ft.Container(
+            content=ft.Row(row, spacing=4),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=7),
+            bgcolor=bg,
+            border=ft.Border.all(1, ACCENT if selected else
+                                 ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE)),
+            border_radius=18, ink=True,
+            on_click=on_click,
+            on_long_press=on_long_press,
+        )
+
+    chips_row = ft.Row(
+        controls=(
+            [_chip("All chats", "", icon=ft.Icons.FORUM, selected=(cur_folder == ""),
+                   on_click=lambda e: _select_folder(""))] +
+            [_chip(f.name, f.id, icon=ft.Icons.FOLDER, selected=(cur_folder == f.id),
+                   on_click=lambda e, fid=f.id: _select_folder(fid),
+                   on_long_press=lambda e, fid=f.id: _manage_folder(fid))
+             for f in folders] +
+            [_chip("New folder", "new", icon=ft.Icons.CREATE_NEW_FOLDER,
+                   on_click=lambda e: _new_folder())]
+        ),
+        spacing=8, scroll=ft.ScrollMode.AUTO,
+    )
+
+    # ---------------------------------------------------------- tiles
     def _tile(c: "Chat") -> ft.Control:
         preview = ""
         try:
@@ -1037,6 +1415,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             size=20,
             color=ACCENT if (c.pinned and dark) else (ACCENT_DARK if c.pinned else ft.Colors.ON_SURFACE_VARIANT),
         )
+        folder_name = app.store.chat_folder_name(c.folder_id)
 
         def _menu() -> ft.PopupMenuButton:
             async def _pin():
@@ -1073,6 +1452,37 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 app.store.delete_chat(cc.id)
                 app.rebuild_current_view()
 
+            def _move_to(fid: str):
+                cc = app.store.load_chat(c.id)
+                if not cc:
+                    return
+                cc.folder_id = fid
+                app.store.save_chat(cc)
+                name = app.store.chat_folder_name(fid) if fid else "All chats"
+                toast(page, f"Moved to {name}")
+                app.rebuild_current_view()
+
+            # this flet version has no nested submenus: list "Move → <folder>"
+            # entries directly in the tile menu
+            move_items = []
+            if c.folder_id:
+                move_items.append(ft.PopupMenuItem(
+                    icon=ft.Icons.FOLDER_OFF,
+                    content=ft.Text("Remove from folder"),
+                    on_click=lambda e: _move_to("")))
+            for f in folders:
+                if f.id == c.folder_id:
+                    continue
+                move_items.append(ft.PopupMenuItem(
+                    icon=ft.Icons.FOLDER,
+                    content=ft.Text(f"Move to {f.name}"),
+                    on_click=lambda e, fid=f.id: _move_to(fid)))
+            if len(folders) < 8:
+                move_items.append(ft.PopupMenuItem(
+                    icon=ft.Icons.CREATE_NEW_FOLDER,
+                    content=ft.Text("New folder…"),
+                    on_click=lambda e: _new_folder()))
+
             return ft.PopupMenuButton(
                 icon=ft.Icons.MORE_VERT, icon_color=ft.Colors.ON_SURFACE_VARIANT,
                 items=[
@@ -1080,6 +1490,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                                      on_click=lambda e: asyncio.ensure_future(_pin())),
                     ft.PopupMenuItem(icon=ft.Icons.EDIT, content=ft.Text("Rename"),
                                      on_click=lambda e: asyncio.ensure_future(_rename())),
+                    *move_items,
                     ft.PopupMenuItem(icon=ft.Icons.CONTENT_COPY, content=ft.Text("Export (Markdown)"),
                                      on_click=lambda e: asyncio.ensure_future(_export())),
                     ft.PopupMenuItem(icon=ft.Icons.DELETE_OUTLINE, content=ft.Text("Delete"),
@@ -1094,8 +1505,20 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 # bounded width); it's VERTICAL expand inside a ListView that
                 # breaks layout.
                 ft.Container(expand=True, content=ft.Column([
-                    ft.Text(c.title or "New chat", size=15, weight=ft.FontWeight.W_500,
-                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Row([
+                        ft.Text(c.title or "New chat", size=15, weight=ft.FontWeight.W_500,
+                                max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                        *([ft.Container(
+                            content=ft.Row([
+                                ft.Icon(ft.Icons.FOLDER, size=10,
+                                        color=CYAN if dark else CYAN_DARK),
+                                ft.Text(folder_name, size=10,
+                                        color=CYAN if dark else CYAN_DARK),
+                            ], spacing=3),
+                            padding=ft.Padding.symmetric(horizontal=7, vertical=2),
+                            bgcolor=ft.Colors.with_opacity(0.10, CYAN if dark else CYAN_DARK),
+                            border_radius=10)] if folder_name else []),
+                    ], spacing=6),
                     ft.Text(preview, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 ], spacing=2, tight=True)),
@@ -1108,20 +1531,25 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         )
         return tile
 
-    chats = app.store.list_chats()
+    chats = app.store.list_chats(cur_folder)
     list_ctrl = ft.ListView(spacing=8, padding=ft.Padding.symmetric(vertical=12, horizontal=16), expand=True)
     if chats:
         list_ctrl.controls = [_tile(c) for c in chats]
     else:
+        folder_name = app.store.chat_folder_name(cur_folder)
+        empty_title = f"\"{folder_name}\" is empty" if folder_name else "No chats yet"
+        empty_hint = ("Move chats here with ⋮ → Move to folder, or start a new one."
+                      if folder_name else "Start one — it stays on your phone.")
         list_ctrl.controls = [ft.Container(
             # NO expand=True — inside a ListView (unbounded height); expand
             # breaks Flutter layout (gray squares). Fixed height + padding.
             alignment=ft.Alignment.CENTER,
             padding=ft.Padding.only(top=100),
             content=ft.Column([
-                ft.Icon(ft.Icons.HISTORY, size=52, color=ft.Colors.OUTLINE),
-                ft.Text("No chats yet", size=18, weight=ft.FontWeight.W_600),
-                ft.Text("Start one — it stays on your phone.", size=13,
+                ft.Icon(ft.Icons.FOLDER_OPEN if folder_name else ft.Icons.HISTORY,
+                        size=52, color=ft.Colors.OUTLINE),
+                ft.Text(empty_title, size=18, weight=ft.FontWeight.W_600),
+                ft.Text(empty_hint, size=13,
                         color=ft.Colors.ON_SURFACE_VARIANT),
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6, tight=True),
         )]
@@ -1130,15 +1558,27 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         title=ft.Text(APP_NAME, weight=ft.FontWeight.W_700, size=20),
         bgcolor=ft.Colors.SURFACE,
         actions=[
+            ft.IconButton(icon=ft.Icons.CREATE_NEW_FOLDER, tooltip="New folder",
+                          on_click=lambda e: _new_folder()),
             ft.IconButton(icon=ft.Icons.SETTINGS, tooltip="Settings",
                           on_click=lambda e: app.open_settings()),
         ],
     )
+    # chats-page toolbar: never overflow at portrait width; title truncates.
+    _title_txt = appbar.title
+    if isinstance(_title_txt, ft.Text):
+        _title_txt.max_lines = 1
+        _title_txt.overflow = ft.TextOverflow.ELLIPSIS
 
     return ft.SafeArea(
         expand=True,
         content=ft.Column([
             appbar,
+            # folder filter chips (scroll if narrow)
+            ft.Container(
+                padding=ft.Padding.symmetric(vertical=6, horizontal=12),
+                content=chips_row,
+            ),
             list_ctrl,
             ft.Container(
                 padding=ft.Padding.symmetric(vertical=8, horizontal=16),
@@ -1278,7 +1718,9 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     # ---- model
     model_dd = ft.Dropdown(
         label="Model", value=prefs.model, filled=True,
-        border_radius=R_FIELD,
+        border_radius=R_FIELD, expand=True,
+        # long model+description labels must not force the dropdown wider
+        # than a phone screen (portrait overflow); the button wraps below.
         options=[ft.DropdownOption(key=m, text=(m + "  —  " + d) if d else m)
                  for m, d in app.models_cache],
         on_select=lambda e: _on_model(e),
@@ -1495,11 +1937,13 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 class TakApp:
     def __init__(self, page: ft.Page):
         self.page = page
+        _PAGE_REF[0] = page          # for copy/link helpers inside bubbles
         self.store = Store()
         self.store.prefs = self.store.load_prefs()
         self.prefs = self.store.prefs
         self.models_cache: list[tuple[str, str]] = list(FALLBACK_MODELS)
         self.view: str = "onboarding"      # onboarding | chats | chat | settings
+        self.current_folder: str = ""      # "" = All chats (folder filter)
         self.current_chat_id: Optional[str] = None
         self.chat_screen: Optional[ChatScreen] = None
         self._key_dialog_open = False
@@ -1518,6 +1962,9 @@ class TakApp:
     def apply_theme(self) -> None:
         self.page.theme = ft.Theme(color_scheme=TAK_DARK if self.dark else TAK_LIGHT)
         self.page.theme_mode = (ft.ThemeMode.DARK if self.dark else ft.ThemeMode.LIGHT)
+        # re-render open chat too: bubbles embed theme-aware code-block styles
+        if self.chat_screen is not None and not self.streaming:
+            self.chat_screen.dark = self.dark
 
     # ------------------------------------------------------------ navigation
     async def enter_app(self) -> None:
@@ -1640,6 +2087,10 @@ class TakApp:
             cs = self.chat_screen
             self.page.add(ft.SafeArea(
                 expand=True,
+                # NO Stack: flet-web's raster skipped the whole Stack content
+                # at portrait widths (message list painted empty while the
+                # DOM semantics kept correct rects). Plain Column paints
+                # reliably; the jump button sits inside the composer row.
                 content=ft.Column([
                     self._chat_appbar(),
                     cs.msgs_view,
@@ -1647,7 +2098,10 @@ class TakApp:
                         padding=ft.Padding.symmetric(vertical=6, horizontal=10),
                         bgcolor=ft.Colors.SURFACE_CONTAINER_LOW if self.dark else ft.Colors.SURFACE_CONTAINER,
                         border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE))),
-                        content=ft.Row([cs.composer, cs.stop_btn if cs.streaming else cs.send_btn], spacing=8),
+                        content=ft.Row(
+                            [cs.jump_btn, cs.composer,
+                             cs.stop_btn if cs.streaming else cs.send_btn],
+                            spacing=8),
                     ),
                 ], spacing=0, expand=True),
             ))
