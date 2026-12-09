@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator, Optional
 import flet as ft
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -304,7 +304,8 @@ class Store:
             lines += [f"{who}{tag}", "", m.content, ""]
         return "\n".join(lines)
 
-    prefs: Prefs = None  # wired by TakApp.__init__
+    # attr wired by TakApp.__init__:
+    prefs: Prefs = None  # type: ignore[assignment]
 
 
 # ================================================================== Groq client
@@ -725,13 +726,15 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
     )
 
-    return ft.Container(
-        content=bubble,
-        expand=True,
-        alignment=ft.Alignment.TOP_RIGHT if is_user else ft.Alignment.TOP_LEFT,
-        padding=ft.Padding.only(left=48 if is_user else 0,
-                                right=0 if is_user else 48,
-                                top=2, bottom=2),
+    # Wrap in a Row (NOT expand=True): ListView children get UNBOUNDED height,
+    # and expand=True inside an unbounded parent makes Flutter layout fail and
+    # paint gray placeholder squares — the bug seen in v1.0.0. A Row gives the
+    # bubble its intrinsic width; MainAxisAlignment pushes it to the right edge
+    # for user messages.
+    return ft.Row(
+        controls=[bubble],
+        alignment=ft.MainAxisAlignment.END if is_user else ft.MainAxisAlignment.START,
+        vertical_alignment=ft.CrossAxisAlignment.START,
     )
 
 
@@ -805,7 +808,10 @@ class ChatScreen:
             alignment=ft.MainAxisAlignment.CENTER, spacing=8,
         )
         return ft.Container(
-            expand=True, alignment=ft.Alignment.CENTER,
+            # NO expand=True here — this lives INSIDE a ListView (unbounded
+            # height); expand would blow up layout (gray squares bug).
+            alignment=ft.Alignment.CENTER,
+            padding=ft.Padding.only(top=80),
             content=ft.Column([
                 ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, size=56, color=ft.Colors.OUTLINE),
                 ft.Text("Ask me anything", size=20, weight=ft.FontWeight.W_600),
@@ -1084,6 +1090,9 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         tile = ft.Container(
             content=ft.Row([
                 leading,
+                # horizontal expand inside a Row is fine (Rows give children
+                # bounded width); it's VERTICAL expand inside a ListView that
+                # breaks layout.
                 ft.Container(expand=True, content=ft.Column([
                     ft.Text(c.title or "New chat", size=15, weight=ft.FontWeight.W_500,
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
@@ -1105,7 +1114,10 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         list_ctrl.controls = [_tile(c) for c in chats]
     else:
         list_ctrl.controls = [ft.Container(
-            expand=True, alignment=ft.Alignment.CENTER,
+            # NO expand=True — inside a ListView (unbounded height); expand
+            # breaks Flutter layout (gray squares). Fixed height + padding.
+            alignment=ft.Alignment.CENTER,
+            padding=ft.Padding.only(top=100),
             content=ft.Column([
                 ft.Icon(ft.Icons.HISTORY, size=52, color=ft.Colors.OUTLINE),
                 ft.Text("No chats yet", size=18, weight=ft.FontWeight.W_600),
@@ -1134,7 +1146,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                     ft.FilledButton(
                         content=ft.Text("New chat", weight=ft.FontWeight.W_600),
                         icon=ft.Icons.ADD, expand=True,
-                        style=ft.ButtonStyle(shape=ft.BorderRadius.all(R_FIELD)),
+                        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
                         on_click=lambda e: asyncio.ensure_future(_new_chat()),
                     ),
                 ]),
@@ -1222,7 +1234,7 @@ def build_onboarding(app: "TakApp") -> ft.Control:
                         ft.FilledButton(
                             content=ft.Text("Start chatting", weight=ft.FontWeight.W_600),
                             icon=ft.Icons.ROCKET_LAUNCH,
-                            style=ft.ButtonStyle(shape=ft.BorderRadius.all(R_FIELD)),
+                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
                             on_click=lambda e: asyncio.ensure_future(_check()))],
                        alignment=ft.MainAxisAlignment.CENTER, spacing=12),
                 ft.Text("Your key is stored only on this phone and sent directly to api.groq.com.",
@@ -1259,7 +1271,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         size=13, color=ft.Colors.ON_SURFACE_VARIANT)
     change_key = ft.OutlinedButton(
         content=ft.Text("Change API key"), icon=ft.Icons.KEY,
-        style=ft.ButtonStyle(shape=ft.BorderRadius.all(R_FIELD)),
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
         on_click=lambda e: asyncio.ensure_future(app.show_key_dialog()),
     )
 
@@ -1335,13 +1347,18 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         segments=[ft.Segment(value="dark", icon=ft.Icons.DARK_MODE, label="Dark"),
                   ft.Segment(value="light", icon=ft.Icons.LIGHT_MODE, label="Light"),
                   ft.Segment(value="system", icon=ft.Icons.AUTO_AWESOME, label="System")],
-        selected={prefs.theme_mode if prefs.theme_mode in ("dark", "light", "system") else "dark"},
+        # MUST be a LIST (or set(): flet converts it) — a bare {…} set literal
+        # is what msgpack chokes on: "can not serialize 'set' object" (v1.0.0
+        # crash when opening Settings). Same fix as TAKVPS: selected=["…"].
+        selected=[prefs.theme_mode if prefs.theme_mode in ("dark", "light", "system") else "dark"],
         allow_empty_selection=False,
         on_change=lambda e: _on_theme(e),
     )
 
     def _on_theme(e):
-        prefs.theme_mode = next(iter(e.control.selected), "dark")
+        sel = e.control.selected or []
+        # flet passes a set instance back in the event; convert safely to a str
+        prefs.theme_mode = list(sel)[0] if len(list(sel)) else "dark"
         app.store.save_prefs()
         app.apply_theme()
         app.rebuild_current_view()
