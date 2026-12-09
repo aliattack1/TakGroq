@@ -1,0 +1,46 @@
+[project]
+name = "TakGroq"
+version = "1.0.0"
+description = "TakGroq — a private Groq AI chat app for Android built with Flet: your own API key, local chat history, editable messages, system prompt and ChatGPT-style personalization."
+requires-python = ">=3.11"
+dependencies = [
+    "flet==1.1.4",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["main"]
+
+# ============================================================================
+# Flet build (APK) configuration — build with:  flet build apk
+# Published on Myket: package com.takgroq.app (see main.py MYKET_* intents).
+[tool.flet]
+org = "com.takgroq"
+project = "TakGroq"
+package_name = "app"
+output_dir = "build"
+
+[tool.flet.android]
+build_mode = "apk"
+# min_sdk_version = 24: Flutter 3.47+ ReleaseMinSdkCheck on GitHub Actions
+# enforces 24 (same lesson TAKVPS/TakIDE learned — Android 7.0+, Aug 2016).
+min_sdk_version = 24
+target_sdk_version = 34
+
+# Permissions: INTERNET + ACCESS_NETWORK_STATE are all TakGroq needs (HTTPS to
+# api.groq.com). Chats and the API key live in the app's private storage dir,
+# which every Android version grants by default — no storage permissions.
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
+
+# Package visibility (Android 11+ <queries>) so the Myket store can be
+# detected before firing myket:// intents (check-update / rate / developer).
+# Without this, can_launch_url("myket://...") returns false on Android 11+.
+[tool.flet.android.queries]
+packages = [
+    "ir.mservices.market",
+]

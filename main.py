@@ -1,0 +1,1720 @@
+
+import asyncio
+import json
+import os
+import re
+import time
+import urllib.request
+import urllib.error
+import uuid
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any, AsyncIterator, Optional
+
+import flet as ft
+
+APP_NAME = "TakGroq"
+APP_VERSION = "1.0.0"
+APP_PACKAGE = "com.takgroq.app"
+
+# ------------------------------------------------------------ Groq endpoints
+GROQ_BASE = "https://api.groq.com/openai/v1"
+
+# Fallback model list (used offline / when /models is unreachable). Order
+# matters: it's the display order in Settings.
+FALLBACK_MODELS: list[tuple[str, str]] = [
+    ("llama-3.3-70b-versatile", "Llama 3.3 70B — fast all-rounder"),
+    ("llama-3.1-8b-instant", "Llama 3.1 8B — instant, light tasks"),
+    ("openai/gpt-oss-120b", "GPT-OSS 120B — most capable"),
+    ("openai/gpt-oss-20b", "GPT-OSS 20B — efficient"),
+    ("moonshotai/kimi-k2-instruct", "Kimi K2 — long-form writing"),
+    ("qwen/qwen3-32b", "Qwen 3 32B — multilingual, math"),
+    ("deepseek-r1-distill-llama-70b", "DeepSeek R1 distill — reasoning"),
+    ("gemma2-9b-it", "Gemma 2 9B — light and quick"),
+]
+DEFAULT_MODEL = "llama-3.3-70b-versatile"
+
+MAX_HISTORY = 40              # messages sent to the API per turn
+MAX_INPUT_CHARS = 12_000      # per-message character cap
+DEFAULT_MAX_TOKENS = 2048
+REQUEST_TIMEOUT = 180        # seconds; Groq streams can take a while
+
+# ------------------------------------------------------------ Myket intents
+# Official Myket developer docs — myket.ir/docs/en/technical/intents:
+#   check-update   myket://check-update?id=<pkg>   (Myket >= 9.8.9)
+#   app page       myket://details?id=<pkg>
+#   download       myket://download/<pkg>
+#   rate/review    myket://comment?id=<pkg>
+#   developer apps myket://developer/<pkg>
+# Web fallbacks open in a browser; Android App Links hop into Myket if installed.
+MYKET_CHECK_UPDATE = f"myket://check-update?id={APP_PACKAGE}"
+MYKET_APP_COMMENT = f"myket://comment?id={APP_PACKAGE}"
+MYKET_DEVELOPER_APPS = f"myket://developer/{APP_PACKAGE}"
+MYKET_WEB_APP = f"https://myket.ir/app/{APP_PACKAGE}"
+MYKET_WEB_DEVELOPER = f"https://myket.ir/developer/{APP_PACKAGE.split('.')[0]}"
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are TakGroq, a helpful assistant on an Android phone app powered by "
+    "the Groq API. Be concise and direct. Use Markdown when it helps."
+)
+
+# ------------------------------------------------------ personalization data
+ABOUT_FIELDS: list[tuple[str, str, str]] = [
+    # (prefs.about key, label, hint)
+    ("work", "What do you do for work?", "e.g. Android developer, nurse"),
+    ("education", "Education", "e.g. BSc in computer science"),
+    ("traits", "What qualities should TakGroq have?", "e.g. curious, direct, funny"),
+    ("other", "Anything else worth knowing?", "e.g. lives in Tehran, loves football"),
+]
+STYLE_OPTIONS: dict[str, list[tuple[str, str]]] = {
+    "tone": [("auto", "Auto"), ("friendly", "Friendly"), ("casual", "Casual"),
+             ("professional", "Professional"), ("witty", "Witty")],
+    "length": [("auto", "Auto"), ("short", "Short"), ("medium", "Medium"), ("long", "Long")],
+    "formality": [("auto", "Auto"), ("neutral", "Neutral"), ("formal", "Formal"),
+                  ("informal", "Informal")],
+    "language": [("auto", "Auto (match your language)"), ("English", "English"),
+                 ("Persian", "Persian (فارسی)"), ("Arabic", "Arabic"),
+                 ("French", "French"), ("German", "German")],
+}
+DEFAULT_ABOUT = {"work": "", "education": "", "traits": "", "other": ""}
+DEFAULT_STYLE = {"tone": "auto", "length": "auto", "formality": "auto", "language": "auto"}
+
+# ==================================================================== theme
+TAK_DARK = ft.ColorScheme(
+    primary="#F55036", on_primary="#FFFFFF",
+    primary_container="#3B1408", on_primary_container="#FFD9D2",
+    secondary="#22D3EE", on_secondary="#062A33",
+    secondary_container="#0E3A44", on_secondary_container="#A5F3FC",
+    tertiary="#22D3EE", on_tertiary="#062A33",
+    tertiary_container="#0E3A44", on_tertiary_container="#A5F3FC",
+    surface="#0B0F14", on_surface="#E7EDF3", on_surface_variant="#8B98A5",
+    surface_container_lowest="#05080C", surface_container_low="#0E1319",
+    surface_container="#131A21", surface_container_high="#1B232C",
+    surface_container_highest="#232D38",
+    outline="#3A4452", outline_variant="#283038",
+    error="#F87171", on_error="#3B0A0A",
+)
+TAK_LIGHT = ft.ColorScheme(
+    primary="#D93A20", on_primary="#FFFFFF",
+    primary_container="#FFDBD4", on_primary_container="#3B1408",
+    secondary="#0891B2", on_secondary="#FFFFFF",
+    secondary_container="#CFF4FB", on_secondary_container="#0E3A44",
+    tertiary="#0891B2", on_tertiary="#FFFFFF",
+    tertiary_container="#CFF4FB", on_tertiary_container="#0E3A44",
+    surface="#F5F7FA", on_surface="#0B0F14", on_surface_variant="#4A5562",
+    surface_container_lowest="#FFFFFF", surface_container_low="#EEF1F5",
+    surface_container="#E7EBF1", surface_container_high="#DFE5EC",
+    surface_container_highest="#D5DDE6",
+    outline="#9AA5B1", outline_variant="#C4CCD4",
+    error="#DC2626", on_error="#FFFFFF",
+)
+
+ACCENT = "#F55036"        # Groq orange (dark theme)
+ACCENT_DARK = "#D93A20"   # darkened for light theme legibility
+CYAN = "#22D3EE"
+CYAN_DARK = "#0891B2"
+
+R_BUBBLE = 18
+R_CARD = 16
+R_FIELD = 14
+
+
+# ==================================================================== model
+@dataclass
+class Msg:
+    role: str                      # "user" | "assistant"
+    content: str
+    ts: float = field(default_factory=time.time)
+    model: str = ""                # model that produced an assistant reply
+    edited: bool = False
+    error: bool = False
+
+    def to_dict(self) -> dict:
+        return {"role": self.role, "content": self.content, "ts": self.ts,
+                "model": self.model, "edited": self.edited, "error": self.error}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Msg":
+        return cls(role=str(d.get("role", "user")), content=str(d.get("content", "")),
+                   ts=float(d.get("ts") or 0), model=str(d.get("model", "")),
+                   edited=bool(d.get("edited")), error=bool(d.get("error")))
+
+
+@dataclass
+class Chat:
+    id: str
+    title: str
+    created: float
+    updated: float
+    messages: list[Msg] = field(default_factory=list)
+    system_prompt: str = ""          # per-chat override; "" = use global prompt
+    pinned: bool = False
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "title": self.title, "created": self.created,
+                "updated": self.updated,
+                "messages": [m.to_dict() for m in self.messages],
+                "system_prompt": self.system_prompt, "pinned": self.pinned}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Chat":
+        return cls(
+            id=str(d.get("id") or uuid.uuid4().hex),
+            title=str(d.get("title") or "New chat"),
+            created=float(d.get("created") or 0),
+            updated=float(d.get("updated") or 0),
+            messages=[m for m in (Msg.from_dict(x) for x in d.get("messages", []))
+                      if isinstance(m, Msg)],
+            system_prompt=str(d.get("system_prompt") or ""),
+            pinned=bool(d.get("pinned")),
+        )
+
+
+@dataclass
+class Prefs:
+    api_key: str = ""
+    base_url: str = GROQ_BASE
+    model: str = DEFAULT_MODEL
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    temperature: float = 0.7
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    theme_mode: str = "dark"         # dark | light | system
+    onboarded: bool = False
+    nickname: str = ""
+    about: dict = field(default_factory=lambda: dict(DEFAULT_ABOUT))
+    style: dict = field(default_factory=lambda: dict(DEFAULT_STYLE))
+    personalization_enabled: bool = True
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Prefs":
+        p = cls()
+        for k in ("base_url", "model", "system_prompt", "theme_mode", "nickname", "api_key"):
+            if k in d and isinstance(d[k], str):
+                setattr(p, k, d[k])
+        try:
+            p.max_tokens = int(d.get("max_tokens") or DEFAULT_MAX_TOKENS)
+        except (TypeError, ValueError):
+            pass
+        try:
+            p.temperature = float(d.get("temperature") or 0.0)
+        except (TypeError, ValueError):
+            pass
+        p.onboarded = bool(d.get("onboarded"))
+        p.personalization_enabled = bool(d.get("personalization_enabled", True))
+        if isinstance(d.get("about"), dict):
+            p.about = {k: str(v) for k, v in d["about"].items() if k in DEFAULT_ABOUT}
+        if isinstance(d.get("style"), dict):
+            p.style = {k: str(v) for k, v in d["style"].items() if k in DEFAULT_STYLE}
+        return p
+
+
+# ================================================================== storage
+def data_dir() -> Path:
+    """App-private data dir. On Android: FLET_APP_STORAGE_DATA (set by the
+    Flet runtime). On desktop: ~/.takgroq."""
+    base = os.environ.get("FLET_APP_STORAGE_DATA") or str(Path.home() / ".takgroq")
+    p = Path(base)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def atomic_write(path: Path, text: str, private: bool = True) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if private else 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def safe_id(cid: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", cid or "none")
+
+
+class Store:
+    """Local persistence: prefs.json + chats/<id>.json. Atomic writes only.
+    The API key never leaves the device (no export, no logs)."""
+
+    def __init__(self) -> None:
+        self.dir = data_dir()
+        self.chats_dir = self.dir / "chats"
+        self.chats_dir.mkdir(parents=True, exist_ok=True)
+        self.prefs_path = self.dir / "prefs.json"
+        self._cache: dict[str, Chat] = {}
+
+    def load_prefs(self) -> Prefs:
+        try:
+            return Prefs.from_dict(json.loads(self.prefs_path.read_text("utf-8")))
+        except (OSError, ValueError, TypeError):
+            return Prefs()
+
+    def save_prefs(self) -> None:
+        self._save(self.prefs_path, json.dumps(asdict(self.prefs), ensure_ascii=False, indent=1))
+
+    def _save(self, path: Path, text: str) -> None:
+        atomic_write(path, text)
+
+    def _chat_path(self, cid: str) -> Path:
+        return self.chats_dir / (safe_id(cid) + ".json")
+
+    def load_chat(self, cid: str) -> Optional[Chat]:
+        if cid in self._cache:
+            return self._cache[cid]
+        try:
+            chat = Chat.from_dict(json.loads(self._chat_path(cid).read_text("utf-8")))
+        except (OSError, ValueError, TypeError):
+            return None
+        self._cache[cid] = chat
+        return chat
+
+    def save_chat(self, chat: Chat) -> None:
+        chat.updated = time.time()
+        self._save(self._chat_path(chat.id), json.dumps(chat.to_dict(), ensure_ascii=False))
+        self._cache[chat.id] = chat
+
+    def delete_chat(self, cid: str) -> None:
+        self._cache.pop(cid, None)
+        try:
+            self._chat_path(cid).unlink()
+        except FileNotFoundError:
+            pass
+
+    def list_chats(self) -> list[Chat]:
+        """Chat summaries (no messages) sorted pinned-first, newest-updated-first."""
+        out: list[Chat] = []
+        for f in self.chats_dir.glob("*.json"):
+            try:
+                d = json.loads(f.read_text("utf-8"))
+                c = Chat(id=str(d.get("id") or f.stem),
+                         title=str(d.get("title") or "New chat"),
+                         created=float(d.get("created") or 0),
+                         updated=float(d.get("updated") or 0),
+                         system_prompt=str(d.get("system_prompt") or ""),
+                         pinned=bool(d.get("pinned")))
+                out.append(c)
+            except (OSError, ValueError, TypeError):
+                continue
+        out.sort(key=lambda c: (not c.pinned, -c.updated))
+        return out
+
+    def export_markdown(self, chat: Chat) -> str:
+        lines = [f"# {chat.title}", ""]
+        for m in chat.messages:
+            who = "## You" if m.role == "user" else "## TakGroq"
+            tag = " *(edited)*" if m.edited else ""
+            lines += [f"{who}{tag}", "", m.content, ""]
+        return "\n".join(lines)
+
+    prefs: Prefs = None  # wired by TakApp.__init__
+
+
+# ================================================================== Groq client
+class GroqError(Exception):
+    def __init__(self, message: str, kind: str = "error") -> None:
+        super().__init__(message)
+        self.message = message
+        self.kind = kind            # error | auth | rate | network | aborted
+
+
+def _friendly_error(status: int, body: str) -> GroqError:
+    """Groq HTTP error -> short actionable message."""
+    msg = ""
+    try:
+        obj = json.loads(body)
+        e = obj.get("error", obj)
+        msg = str((e.get("message") if isinstance(e, dict) else e) or "")[:300]
+    except (ValueError, TypeError):
+        msg = body[:300]
+    if status == 401:
+        return GroqError("Invalid API key. Check it in Settings — console.groq.com/keys.", "auth")
+    if status == 403:
+        return GroqError("Groq refused the request (403). The key may lack access to this "
+                         "model, or your network/region is blocked.", "auth")
+    if status == 404:
+        return GroqError("Model not found — it may be deprecated. Pick another model.", "error")
+    if status == 429:
+        return GroqError("Rate limit reached. Wait a moment or pick a smaller model.", "rate")
+    if status >= 500:
+        return GroqError("Groq server error — try again in a moment.", "error")
+    return GroqError(msg or f"Request failed (HTTP {status}).", "error")
+
+
+async def groq_list_models(api_key: str, base_url: str = GROQ_BASE) -> list[tuple[str, str]]:
+    """[(model_id, description)] from GET /models. Raises GroqError."""
+    url = (base_url or GROQ_BASE).rstrip("/") + "/models"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}",
+                                                "User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    loop = asyncio.get_running_loop()
+
+    def _fetch() -> bytes:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.read()
+
+    try:
+        raw = await loop.run_in_executor(None, _fetch)
+        obj = json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise _friendly_error(e.code, e.read().decode("utf-8", "replace")) from e
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise GroqError(f"Can't reach Groq — check your connection. ({e})", "network") from e
+    data = obj.get("data", []) if isinstance(obj, dict) else []
+    out = [(str(m.get("id", "")), str(m.get("description", "") or "")) for m in data if m.get("id")]
+    if not out:
+        raise GroqError("Groq returned an empty model list.", "error")
+    return out
+
+
+def build_api_messages(prefs: Prefs, chat_system_prompt: str,
+                       history: list[dict]) -> list[dict]:
+    """Messages array for one API call: system prompt (per-chat override or
+    global) + the personalization block + capped history."""
+    system = (chat_system_prompt or prefs.system_prompt or "").strip()
+    blocks: list[str] = [system] if system else []
+
+    if prefs.personalization_enabled:
+        facts: list[str] = []
+        if prefs.nickname.strip():
+            facts.append(f"The user's preferred name is \"{prefs.nickname.strip()}\" — use it.")
+        for key, label, _hint in ABOUT_FIELDS:
+            v = str((prefs.about or {}).get(key, "")).strip()
+            if v:
+                facts.append(f"{label}: {v}")
+        s = prefs.style or {}
+        tone = str(s.get("tone", "auto")).strip()
+        if tone and tone != "auto":
+            facts.append(f"Reply with a {tone} tone.")
+        length = str(s.get("length", "auto")).strip()
+        if length and length != "auto":
+            facts.append(f"Preferred reply length: {length}.")
+        formality = str(s.get("formality", "auto")).strip()
+        if formality and formality != "auto":
+            facts.append(f"Formality level: {formality}.")
+        language = str(s.get("language", "auto")).strip()
+        if language and language != "auto":
+            facts.append(f"Always write your replies in {language}.")
+        if facts:
+            blocks.append("About the user (applies to every reply):\n"
+                         + "\n".join(f"- {f}" for f in facts))
+
+    out: list[dict] = []
+    if blocks:
+        out.append({"role": "system", "content": "\n\n".join(blocks)})
+    out.extend(history[-MAX_HISTORY:])
+    return out
+
+
+
+import asyncio
+import json
+import urllib.request
+import urllib.error
+from typing import AsyncIterator, Optional
+
+import flet as ft
+
+
+# ================================================================== streaming
+async def groq_stream_chat(
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    *,
+    base_url: str = GROQ_BASE,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    temperature: float = 0.7,
+    stop: Optional[asyncio.Event] = None,
+) -> AsyncIterator[str]:
+    """Yield assistant text deltas from Groq's OpenAI-compatible endpoint.
+
+    Stdlib-only: the blocking HTTPS call runs in a worker thread; SSE lines
+    flow through an asyncio Queue. A set `stop` event cancels mid-stream.
+    """
+    url = (base_url or GROQ_BASE).rstrip("/") + "/chat/completions"
+    body = json.dumps({
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    })
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    DONE = object()
+
+    def _worker() -> None:
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as r:
+                if r.status >= 400:
+                    raw = r.read().decode("utf-8", "replace")
+                    queue.put_nowait(("err", _friendly_error(r.status, raw)))
+                    return
+                buf = b""
+                while True:
+                    if stop is not None and stop.is_set():
+                        break
+                    chunk = r.read(2048)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        queue.put_nowait(("line", line.decode("utf-8", "replace")))
+            queue.put_nowait(("end", None))
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read().decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                raw = ""
+            queue.put_nowait(("err", _friendly_error(e.code, raw)))
+        except Exception as e:  # noqa: BLE001
+            queue.put_nowait(("err", GroqError(f"Connection failed: {e}", "network")))
+
+    loop.run_in_executor(None, _worker)
+
+    aborted = False
+    try:
+        while True:
+            if stop is not None and stop.is_set():
+                aborted = True
+                break
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=0.25)
+            except asyncio.TimeoutError:
+                continue
+            kind, payload = item
+            if kind == "err":
+                raise payload
+            if kind == "end":
+                break
+            # ("line", str)
+            line: str = payload
+            if line.startswith("data:"):
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    obj = json.loads(data)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if "error" in obj:
+                    e = obj["error"]
+                    msg = str((e.get("message") if isinstance(e, dict) else e) or "")[:300]
+                    raise GroqError(msg or "Groq reported an error mid-stream.", "error")
+                choices = obj.get("choices") or []
+                if choices:
+                    delta = (choices[0].get("delta") or {}).get("content")
+                    if delta:
+                        yield delta
+    except GeneratorExit:
+        raise
+    finally:
+        if aborted:
+            raise GroqError("Stopped.", "aborted")
+
+
+# ================================================================== UI helpers
+def toast(page: ft.Page, msg: str, error: bool = False) -> None:
+    page.show_dialog(ft.SnackBar(
+        content=ft.Text(msg),
+        bgcolor=ft.Colors.ERROR_CONTAINER if error else None,
+    ))
+
+
+async def copy_text(page: ft.Page, text: str) -> None:
+    clip = getattr(page, "_tak_clip", None)
+    if clip is None:
+        clip = ft.Clipboard()
+        try:
+            page.services.append(clip)
+            page.update()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            page._tak_clip = clip
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        await clip.set(text)
+        toast(page, "Copied")
+    except Exception:  # noqa: BLE001
+        toast(page, "Copy failed", error=True)
+
+
+def _get_launcher(page: ft.Page) -> ft.UrlLauncher:
+    launcher = getattr(page, "_tak_launcher", None)
+    if launcher is None:
+        launcher = ft.UrlLauncher()
+        try:
+            page.services.append(launcher)
+            page.update()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            page._tak_launcher = launcher
+        except Exception:  # noqa: BLE001
+            pass
+    return launcher
+
+
+async def open_url(page: ft.Page, url: str) -> bool:
+    try:
+        return await _get_launcher(page).launch_url(url)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def can_open_url(page: ft.Page, url: str) -> bool:
+    try:
+        return await _get_launcher(page).can_launch_url(url)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def myket_intent(page: ft.Page, intent_uri: str, web_url: str) -> bool:
+    """Fire an official myket:// intent (Myket developer docs), falling back
+    to the Myket web page. can_launch_url needs the <queries> entry for
+    ir.mservices.market declared in pyproject.toml."""
+    if await can_open_url(page, intent_uri):
+        try:
+            if await open_url(page, intent_uri):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return await open_url(page, web_url)
+
+
+# ================================================================== dialogs
+def confirm_dialog(page: ft.Page, title: str, body: str, *,
+                   on_yes=None, yes_text: str = "Delete", danger: bool = True) -> None:
+    color = ft.Colors.ERROR if danger else ACCENT
+
+    def _yes(_e=None):
+        page.pop_dialog()
+        if on_yes is not None:
+            res = on_yes()
+            if asyncio.iscoroutine(res):
+                asyncio.ensure_future(res)
+
+    dlg = ft.AlertDialog(
+        modal=True,
+        title=ft.Row([ft.Icon(ft.Icons.ERROR_OUTLINE_ROUNDED if danger else ft.Icons.INFO_OUTLINE,
+                              color=color, size=22),
+                      ft.Text(title, weight=ft.FontWeight.W_600)], spacing=8),
+        content=ft.Text(body, size=14),
+        actions=[
+            ft.TextButton("Cancel", on_click=lambda _: page.pop_dialog()),
+            ft.FilledButton(content=ft.Text(yes_text), bgcolor=color,
+                            on_click=_yes),
+        ],
+        actions_alignment=ft.MainAxisAlignment.END,
+    )
+    page.show_dialog(dlg)
+
+
+def prompt_dialog(page: ft.Page, title: str, *, label: str = "", value: str = "",
+                  ok_text: str = "Save", on_ok=None) -> None:
+    """One-field modal: on_ok(new_text) is called (coroutine allowed)."""
+    tf = ft.TextField(label=label, value=value, border_radius=R_FIELD, filled=True,
+                      autofocus=True, on_submit=lambda e: _ok())
+
+    def _ok(_e=None):
+        new = (tf.value or "").strip()
+        page.pop_dialog()
+        if on_ok is not None:
+            res = on_ok(new)
+            if asyncio.iscoroutine(res):
+                asyncio.ensure_future(res)
+
+    dlg = ft.AlertDialog(
+        modal=True,
+        title=ft.Text(title, weight=ft.FontWeight.W_600),
+        content=ft.Container(width=320, content=tf),
+        actions=[
+            ft.TextButton("Cancel", on_click=lambda _: page.pop_dialog()),
+            ft.FilledButton(content=ft.Text(ok_text), on_click=_ok),
+        ],
+        actions_alignment=ft.MainAxisAlignment.END,
+    )
+    page.show_dialog(dlg)
+
+
+
+import asyncio
+import re
+import time
+import uuid
+from typing import Optional
+
+import flet as ft
+
+
+# ============================================================ message bubble
+def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
+                   on_edit=None, on_copy=None, on_retry=None, on_delete=None) -> ft.Container:
+    """One chat bubble. User = right-aligned orange tint; AI = left card with
+    model chip. The trailing ⋮ menu gives Edit / Copy / Retry / Delete."""
+    is_user = msg.role == "user"
+    err_color = ft.Colors.ERROR_CONTAINER if msg.error else None
+
+    body_md = ft.Markdown(
+        msg.content if msg.content.strip() else ("▌" if streaming else ""),
+        selectable=True,
+        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+        code_theme=ft.MarkdownCodeTheme.GITHUB,
+        shrink_wrap=True,
+        fit_content=True,
+    )
+
+    chips: list[ft.Control] = []
+    if not is_user and msg.model and not streaming:
+        chips.append(ft.Container(
+            content=ft.Text(msg.model, size=10, color=ft.Colors.ON_SECONDARY_CONTAINER,
+                            weight=ft.FontWeight.W_500),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            bgcolor=ft.Colors.with_opacity(0.12, CYAN if dark else CYAN_DARK),
+            border_radius=8,
+        ))
+    if msg.edited:
+        chips.append(ft.Container(
+            content=ft.Text("edited", size=10, color=ft.Colors.ON_SURFACE_VARIANT),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE),
+            border_radius=8,
+        ))
+
+    def _act(icon, label, cb):
+        return ft.PopupMenuItem(icon=icon, content=ft.Text(label),
+                               on_click=lambda _, f=cb: asyncio.ensure_future(f(msg)))
+
+    menu_items = [
+        _act(ft.Icons.EDIT, "Edit", on_edit or (lambda m: None)),
+        _act(ft.Icons.CONTENT_COPY, "Copy", on_copy or (lambda m: None)),
+    ]
+    if not is_user and on_retry is not None:
+        menu_items.append(_act(ft.Icons.REFRESH, "Retry", on_retry))
+    menu_items.append(_act(ft.Icons.DELETE_OUTLINE,
+                           "Delete", on_delete or (lambda m: None)))
+
+    actions_menu = ft.PopupMenuButton(
+        icon=ft.Icons.MORE_VERT, icon_size=16,
+        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        items=menu_items,
+    )
+
+    meta_row = ft.Row(
+        controls=chips + [ft.Container(expand=True), actions_menu],
+        spacing=6,
+    )
+
+    bubble = ft.Container(
+        content=ft.Column([body_md, meta_row], spacing=6),
+        padding=ft.Padding.all(12),
+        bgcolor=(err_color or (ft.Colors.with_opacity(0.14, ACCENT) if is_user
+                               else ft.Colors.SURFACE_CONTAINER if dark
+                               else ft.Colors.SURFACE_CONTAINER_LOW)),
+        border_radius=ft.BorderRadius.all(R_BUBBLE),
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.07, ft.Colors.OUTLINE)),
+        animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
+    )
+
+    return ft.Container(
+        content=bubble,
+        expand=True,
+        alignment=ft.Alignment.TOP_RIGHT if is_user else ft.Alignment.TOP_LEFT,
+        padding=ft.Padding.only(left=48 if is_user else 0,
+                                right=0 if is_user else 48,
+                                top=2, bottom=2),
+    )
+
+
+# ============================================================ chat screen
+class ChatScreen:
+    """Main chat view: message list, composer, streaming, message actions."""
+
+    def __init__(self, app: "TakApp", chat: "Chat"):
+        self.app = app
+        self.page = app.page
+        self.chat = chat
+        self.store = app.store
+        self.prefs = app.store.prefs
+        self.dark = app.dark
+        self.streaming = False
+        self.stop_event: Optional[asyncio.Event] = None
+        self._last_paint = 0.0
+
+        self.composer = ft.TextField(
+            hint_text="Message TakGroq…",
+            multiline=True, min_lines=1, max_lines=5,
+            border_radius=24, filled=True, shift_enter=True,
+            content_padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+            on_submit=lambda e: asyncio.ensure_future(self.send()),
+        )
+        self.send_btn = ft.IconButton(
+            icon=ft.Icons.SEND_ROUNDED, bgcolor=ACCENT if self.dark else ACCENT_DARK,
+            icon_color="#FFFFFF", tooltip="Send",
+            style=ft.ButtonStyle(shape=ft.CircleBorder()),
+            on_click=lambda e: asyncio.ensure_future(self.send()),
+        )
+        self.stop_btn = ft.IconButton(
+            icon=ft.Icons.STOP_CIRCLE_ROUNDED, bgcolor=ft.Colors.ERROR,
+            icon_color="#FFFFFF", tooltip="Stop", visible=False,
+            style=ft.ButtonStyle(shape=ft.CircleBorder()),
+            on_click=lambda e: self.stop(),
+        )
+        self.msgs_view = ft.ListView(spacing=4, padding=ft.Padding.symmetric(vertical=8, horizontal=12), expand=True, auto_scroll=True)
+        self.rebuild()
+
+    # ------------------------------------------------------------ rendering
+    def rebuild(self) -> None:
+        self.msgs_view.controls = [
+            message_bubble(m, self.app.dark,
+                           on_edit=self.edit_msg, on_copy=self.copy_msg,
+                           on_retry=self.retry_msg, on_delete=self.delete_msg)
+            for m in self.chat.messages
+        ]
+        if not self.chat.messages:
+            self.msgs_view.controls = [self._empty_state()]
+
+    def _empty_state(self) -> ft.Control:
+        pers = personalization_summary(self.prefs)
+        sugg = ft.Row(
+            controls=[
+                ft.Container(
+                    content=ft.Text("Explain something", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                    bgcolor=ft.Colors.SURFACE_CONTAINER if self.dark else ft.Colors.SURFACE_CONTAINER,
+                    border_radius=20, ink=True,
+                    on_click=lambda e: self._suggest("Explain "),
+                ),
+                ft.Container(
+                    content=ft.Text("Write code", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                    bgcolor=ft.Colors.SURFACE_CONTAINER,
+                    border_radius=20, ink=True,
+                    on_click=lambda e: self._suggest("Write code that "),
+                ),
+            ],
+            alignment=ft.MainAxisAlignment.CENTER, spacing=8,
+        )
+        return ft.Container(
+            expand=True, alignment=ft.Alignment.CENTER,
+            content=ft.Column([
+                ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, size=56, color=ft.Colors.OUTLINE),
+                ft.Text("Ask me anything", size=20, weight=ft.FontWeight.W_600),
+                ft.Text("Powered by Groq's fastest models.", size=13,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+                *([ft.Container(
+                    content=ft.Text(pers, size=12, color=CYAN if self.dark else CYAN_DARK),
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=4),
+                    bgcolor=ft.Colors.with_opacity(0.10, CYAN if self.dark else CYAN_DARK),
+                    border_radius=20)] if pers else []),
+                ft.Container(height=8),
+                sugg,
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6, tight=True),
+        )
+
+    def _suggest(self, prefix: str) -> None:
+        self.composer.value = prefix
+        self.page.update()
+        try:
+            self.composer.focus()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------ send/stream
+    async def send(self) -> None:
+        if self.streaming:
+            return
+        text = (self.composer.value or "").strip()[:MAX_INPUT_CHARS]
+        if not text:
+            return
+        if not self.prefs.api_key:
+            await self.app.show_key_dialog()
+            return
+
+        user_msg = Msg(role="user", content=text)
+        ai_msg = Msg(role="assistant", content="", model=self.prefs.model)
+        self.chat.messages += [user_msg, ai_msg]
+        if not self.chat.title:
+            self.chat.title = text[:48]
+        self.store.save_chat(self.chat)
+
+        self.composer.value = ""
+        self._set_busy(True)
+        self.rebuild()
+        self._scroll_bottom()
+        self.page.update()
+
+        self.stop_event = asyncio.Event()
+        await self._stream(ai_msg)
+
+    async def _stream(self, ai_msg: Msg) -> None:
+        prefs = self.prefs
+        history = [{"role": m.role, "content": m.content}
+                   for m in self.chat.messages if m is not ai_msg and not m.error]
+        buf = ""
+        aborted = False
+        try:
+            api_messages = build_api_messages(prefs, self.chat.system_prompt, history)
+            async for delta in groq_stream_chat(
+                api_key=prefs.api_key,
+                model=prefs.model or DEFAULT_MODEL,
+                messages=api_messages,
+                base_url=prefs.base_url or GROQ_BASE,
+                max_tokens=prefs.max_tokens, temperature=prefs.temperature,
+                stop=self.stop_event,
+            ):
+                buf += delta
+                ai_msg.content = buf
+                self._paint_streaming(ai_msg)
+        except GroqError as ex:
+            if ex.kind == "aborted":
+                aborted = True
+            else:
+                ai_msg.error = True
+                ai_msg.content = f"⚠️ {ex.message}"
+        except Exception as ex:  # noqa: BLE001
+            ai_msg.error = True
+            ai_msg.content = f"⚠️ {ex}"
+        finally:
+            if aborted:
+                ai_msg.content = (buf + "\n\n*(stopped)*").strip()
+            elif not buf:
+                if not ai_msg.error:
+                    ai_msg.content = "(empty reply)"
+            self._set_busy(False)
+            self.stop_event = None
+            self.store.save_chat(self.chat)
+            self.rebuild()
+            self.app.refresh_chat_list()
+            self.page.update()
+
+    def _paint_streaming(self, ai_msg: Msg) -> None:
+        """Throttled repaint of only the streaming bubble (>=80ms apart)."""
+        now = time.monotonic()
+        if now - self._last_paint < 0.08:
+            return
+        self._last_paint = now
+        if self.msgs_view.controls and self.chat.messages:
+            self.msgs_view.controls[-1] = message_bubble(
+                ai_msg, self.app.dark, streaming=True,
+                on_edit=self.edit_msg, on_copy=self.copy_msg,
+                on_retry=self.retry_msg, on_delete=self.delete_msg)
+        self.page.update()
+
+    def _set_busy(self, busy: bool) -> None:
+        self.streaming = busy
+        self.composer.disabled = busy
+        self.send_btn.visible = not busy
+        self.stop_btn.visible = busy
+
+    def stop(self) -> None:
+        if self.stop_event:
+            self.stop_event.set()
+
+    def _scroll_bottom(self) -> None:
+        try:
+            coro = self.msgs_view.scroll_to(offset=-1, duration=250)
+            if asyncio.iscoroutine(coro):
+                asyncio.ensure_future(coro)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------ actions
+    async def edit_msg(self, msg: Msg) -> None:
+        """Edit any message — user OR AI. Saves the new text; editing does not
+        auto-regenerate (the user can then tap Retry on the AI bubble)."""
+        prompt_dialog(
+            self.page,
+            "Edit message",
+            label="Edited text",
+            value=msg.content,
+            on_ok=lambda new: self._apply_edit(msg, new),
+        )
+
+    def _apply_edit(self, msg: Msg, new: str) -> None:
+        if not new or new == msg.content:
+            return
+        msg.content = new
+        msg.edited = True
+        self.store.save_chat(self.chat)
+        self.rebuild()
+        self.app.refresh_chat_list()
+        self.page.update()
+
+    async def copy_msg(self, msg: Msg) -> None:
+        await copy_text(self.page, msg.content)
+
+    async def retry_msg(self, msg: Msg) -> None:
+        """Retry an AI message: drop it (and everything after) and regenerate."""
+        if self.streaming:
+            toast(self.page, "Wait for the current reply to finish", error=True)
+            return
+        idx = next((i for i, m in enumerate(self.chat.messages) if m is msg), None)
+        if idx is None:
+            return
+        self.chat.messages = self.chat.messages[:idx]
+        self.store.save_chat(self.chat)
+        self._regenerate()
+
+    async def delete_msg(self, msg: Msg) -> None:
+        confirm_dialog(
+            self.page, "Delete message?",
+            "This removes the message from this chat. It cannot be undone.",
+            on_yes=lambda: self._do_delete(msg),
+        )
+
+    def _do_delete(self, msg: Msg) -> None:
+        if msg in self.chat.messages:
+            self.chat.messages.remove(msg)
+            self.store.save_chat(self.chat)
+            self.rebuild()
+            self.page.update()
+
+    def _regenerate(self) -> None:
+        """Ask the model again with the current history (after edit/retry)."""
+        if self.streaming:
+            return
+        ai_msg = Msg(role="assistant", content="", model=self.prefs.model)
+        self.chat.messages.append(ai_msg)
+        self._set_busy(True)
+        self.rebuild()
+        self._scroll_bottom()
+        self.page.update()
+        self.stop_event = asyncio.Event()
+        asyncio.ensure_future(self._stream(ai_msg))
+
+
+# ============================================================ chats list page
+def personalization_summary(prefs) -> str:
+    bits = []
+    if prefs.nickname:
+        bits.append(f"calls you {prefs.nickname}")
+    tone = str((prefs.style or {}).get("tone", "auto"))
+    if tone not in ("", "auto"):
+        bits.append(f"{tone} tone")
+    lang = str((prefs.style or {}).get("language", "auto"))
+    if lang not in ("", "auto"):
+        bits.append(f"replies in {lang}")
+    return " · ".join(bits[:2])
+
+
+def build_chats_page(app: "TakApp") -> ft.Control:
+    """History: all local chats, pinned first, newest first."""
+    page = app.page
+    dark = app.dark
+
+    async def _new_chat():
+        chat = Chat(id=uuid.uuid4().hex, title="", created=time.time(), updated=time.time())
+        app.store.save_chat(chat)
+        await app.open_chat(chat)
+
+    def _tile(c: "Chat") -> ft.Control:
+        preview = ""
+        try:
+            d = json.loads((app.store.chats_dir / (safe_id(c.id) + ".json")).read_text("utf-8"))
+            msgs = d.get("messages", [])
+            if msgs:
+                preview = str(msgs[-1].get("content", ""))[:70]
+        except Exception:  # noqa: BLE001
+            preview = ""
+        leading = ft.Icon(
+            (ft.Icons.PUSH_PIN if c.pinned else ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED),
+            size=20,
+            color=ACCENT if (c.pinned and dark) else (ACCENT_DARK if c.pinned else ft.Colors.ON_SURFACE_VARIANT),
+        )
+
+        def _menu() -> ft.PopupMenuButton:
+            async def _pin():
+                cc = app.store.load_chat(c.id)
+                if cc:
+                    cc.pinned = not cc.pinned
+                    app.store.save_chat(cc)
+                    app.rebuild_current_view()
+
+            async def _rename():
+                full = app.store.load_chat(c.id)
+                if not full:
+                    return
+                prompt_dialog(page, "Rename chat", label="Title", value=full.title,
+                              on_ok=lambda new: _apply_rename(full, new))
+
+            def _apply_rename(cc: "Chat", new: str):
+                cc.title = new or "New chat"
+                app.store.save_chat(cc)
+                app.rebuild_current_view()
+
+            async def _export():
+                full = app.store.load_chat(c.id)
+                if not full:
+                    return
+                await copy_text(page, app.store.export_markdown(full))
+
+            def _del():
+                confirm_dialog(page, "Delete chat?",
+                              f"\"{c.title or 'New chat'}\" and its whole history will be deleted.",
+                              on_yes=lambda: _do_delete(c))
+
+            def _do_delete(cc: "Chat"):
+                app.store.delete_chat(cc.id)
+                app.rebuild_current_view()
+
+            return ft.PopupMenuButton(
+                icon=ft.Icons.MORE_VERT, icon_color=ft.Colors.ON_SURFACE_VARIANT,
+                items=[
+                    ft.PopupMenuItem(icon=ft.Icons.PUSH_PIN, content=ft.Text("Pin / Unpin"),
+                                     on_click=lambda e: asyncio.ensure_future(_pin())),
+                    ft.PopupMenuItem(icon=ft.Icons.EDIT, content=ft.Text("Rename"),
+                                     on_click=lambda e: asyncio.ensure_future(_rename())),
+                    ft.PopupMenuItem(icon=ft.Icons.CONTENT_COPY, content=ft.Text("Export (Markdown)"),
+                                     on_click=lambda e: asyncio.ensure_future(_export())),
+                    ft.PopupMenuItem(icon=ft.Icons.DELETE_OUTLINE, content=ft.Text("Delete"),
+                                     on_click=lambda e: _del()),
+                ],
+            )
+
+        tile = ft.Container(
+            content=ft.Row([
+                leading,
+                ft.Container(expand=True, content=ft.Column([
+                    ft.Text(c.title or "New chat", size=15, weight=ft.FontWeight.W_500,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Text(preview, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                ], spacing=2, tight=True)),
+                _menu(),
+            ], spacing=4),
+            padding=ft.Padding.symmetric(vertical=6, horizontal=10),
+            bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
+            border_radius=R_CARD, ink=True,
+            on_click=lambda e, cc=c: asyncio.ensure_future(app.open_chat_by_id(cc.id)),
+        )
+        return tile
+
+    chats = app.store.list_chats()
+    list_ctrl = ft.ListView(spacing=8, padding=ft.Padding.symmetric(vertical=12, horizontal=16), expand=True)
+    if chats:
+        list_ctrl.controls = [_tile(c) for c in chats]
+    else:
+        list_ctrl.controls = [ft.Container(
+            expand=True, alignment=ft.Alignment.CENTER,
+            content=ft.Column([
+                ft.Icon(ft.Icons.HISTORY, size=52, color=ft.Colors.OUTLINE),
+                ft.Text("No chats yet", size=18, weight=ft.FontWeight.W_600),
+                ft.Text("Start one — it stays on your phone.", size=13,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6, tight=True),
+        )]
+
+    appbar = ft.AppBar(
+        title=ft.Text(APP_NAME, weight=ft.FontWeight.W_700, size=20),
+        bgcolor=ft.Colors.SURFACE,
+        actions=[
+            ft.IconButton(icon=ft.Icons.SETTINGS, tooltip="Settings",
+                          on_click=lambda e: app.open_settings()),
+        ],
+    )
+
+    return ft.SafeArea(
+        expand=True,
+        content=ft.Column([
+            appbar,
+            list_ctrl,
+            ft.Container(
+                padding=ft.Padding.symmetric(vertical=8, horizontal=16),
+                content=ft.Row([
+                    ft.FilledButton(
+                        content=ft.Text("New chat", weight=ft.FontWeight.W_600),
+                        icon=ft.Icons.ADD, expand=True,
+                        style=ft.ButtonStyle(shape=ft.BorderRadius.all(R_FIELD)),
+                        on_click=lambda e: asyncio.ensure_future(_new_chat()),
+                    ),
+                ]),
+            ),
+        ], spacing=0, expand=True),
+    )
+
+
+
+import asyncio
+import time
+import uuid
+from typing import Optional
+
+import flet as ft
+
+
+# ============================================================ onboarding
+def build_onboarding(app: "TakApp") -> ft.Control:
+    """First-run screen: the user enters their personal Groq API key."""
+    page = app.page
+    dark = app.dark
+    key_field = ft.TextField(
+        label="Your Groq API key", hint_text="gsk_…", password=True,
+        can_reveal_password=True, border_radius=R_FIELD, filled=True,
+        autofocus=True, prefix_icon=ft.Icons.KEY,
+        on_submit=lambda e: asyncio.ensure_future(_check()),
+    )
+    status = ft.Text("", size=13)
+    ring = ft.ProgressRing(width=22, height=22, visible=False)
+
+    async def _check():
+        key = (key_field.value or "").strip()
+        status.color = ft.Colors.ERROR
+        if not key.lower().startswith("gsk_"):
+            status.value = "Groq keys start with gsk_ — check for typos."
+            page.update()
+            return
+        ring.visible = True
+        status.color = ft.Colors.ON_SURFACE_VARIANT
+        status.value = "Checking the key with Groq…"
+        page.update()
+        try:
+            models = await groq_list_models(key, app.store.prefs.base_url)
+            app.store.prefs.api_key = key
+            app.store.prefs.onboarded = True
+            app.store.save_prefs()
+            app.set_models(models)
+            await app.enter_app()
+        except GroqError as ex:
+            ring.visible = False
+            status.value = ex.message
+            page.update()
+
+    accent = ACCENT if dark else ACCENT_DARK
+    return ft.SafeArea(
+        expand=True,
+        content=ft.Container(
+            expand=True, alignment=ft.Alignment.CENTER,
+            padding=ft.Padding.all(24),
+            content=ft.Column([
+                ft.Container(height=24),
+                ft.Icon(ft.Icons.AUTO_AWESOME, size=64, color=accent),
+                ft.Text(APP_NAME, size=34, weight=ft.FontWeight.W_700),
+                ft.Text("Chat with the fastest AI models — on your phone, with your own Groq key.",
+                        size=15, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER),
+                ft.Container(height=18),
+                ft.Container(
+                    content=ft.Column([
+                        key_field,
+                        ft.Row([
+                            ft.Text("No key yet?", size=13, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.TextButton(content=ft.Text("Get one free at console.groq.com"),
+                                          on_click=lambda e: asyncio.ensure_future(
+                                              open_url(page, "https://console.groq.com/keys"))),
+                        ], spacing=4),
+                        status,
+                    ], spacing=10),
+                    padding=ft.Padding.all(16),
+                    bgcolor=ft.Colors.SURFACE_CONTAINER,
+                    border_radius=R_CARD,
+                ),
+                ft.Container(height=8),
+                ft.Row([ring,
+                        ft.FilledButton(
+                            content=ft.Text("Start chatting", weight=ft.FontWeight.W_600),
+                            icon=ft.Icons.ROCKET_LAUNCH,
+                            style=ft.ButtonStyle(shape=ft.BorderRadius.all(R_FIELD)),
+                            on_click=lambda e: asyncio.ensure_future(_check()))],
+                       alignment=ft.MainAxisAlignment.CENTER, spacing=12),
+                ft.Text("Your key is stored only on this phone and sent directly to api.groq.com.",
+                        size=11, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
+        ),
+    )
+
+
+# ============================================================ settings
+def build_settings_page(app: "TakApp") -> ft.Control:
+    page = app.page
+    prefs = app.store.prefs
+    dark = app.dark
+    accent = ACCENT if dark else ACCENT_DARK
+
+    def card(*controls) -> ft.Container:
+        return ft.Container(
+            content=ft.Column(list(controls), spacing=10),
+            padding=ft.Padding.all(16),
+            bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
+            border_radius=R_CARD,
+        )
+
+    def section(title: str, *controls) -> ft.Column:
+        return ft.Column([
+            ft.Text(title.upper(), size=12, weight=ft.FontWeight.W_700, color=accent),
+            *controls,
+        ], spacing=8)
+
+    # ---- API key
+    key_status = ft.Text(
+        ("Key set — ends …" + prefs.api_key[-6:]) if prefs.api_key else "No key set",
+        size=13, color=ft.Colors.ON_SURFACE_VARIANT)
+    change_key = ft.OutlinedButton(
+        content=ft.Text("Change API key"), icon=ft.Icons.KEY,
+        style=ft.ButtonStyle(shape=ft.BorderRadius.all(R_FIELD)),
+        on_click=lambda e: asyncio.ensure_future(app.show_key_dialog()),
+    )
+
+    # ---- model
+    model_dd = ft.Dropdown(
+        label="Model", value=prefs.model, filled=True,
+        border_radius=R_FIELD,
+        options=[ft.DropdownOption(key=m, text=(m + "  —  " + d) if d else m)
+                 for m, d in app.models_cache],
+        on_select=lambda e: _on_model(e),
+    )
+
+    def _on_model(e):
+        prefs.model = e.control.value or prefs.model
+        app.store.save_prefs()
+        toast(page, f"Model: {prefs.model}")
+
+    refresh_btn = ft.IconButton(
+        icon=ft.Icons.REFRESH, tooltip="Refresh model list", icon_color=accent,
+        on_click=lambda e: asyncio.ensure_future(app.refresh_models()),
+    )
+
+    # ---- generation
+    temp_val = ft.Text(f"{prefs.temperature:.1f}", size=13, color=ft.Colors.ON_SURFACE_VARIANT)
+    temp_slider = ft.Slider(min=0, max=2, divisions=20, value=prefs.temperature,
+                            active_color=accent, label="{value}",
+                            on_change=lambda e: _on_temp(e))
+
+    def _on_temp(e):
+        prefs.temperature = round(float(e.control.value), 2)
+        temp_val.value = f"{prefs.temperature:.1f}"
+        app.store.save_prefs()
+        page.update()
+
+    max_tok = ft.TextField(
+        label="Max tokens per reply", value=str(prefs.max_tokens), dense=True,
+        border_radius=R_FIELD, filled=True, keyboard_type=ft.KeyboardType.NUMBER,
+        on_blur=lambda e: _on_tok(), on_submit=lambda e: _on_tok(),
+    )
+
+    def _on_tok():
+        try:
+            prefs.max_tokens = max(256, min(8192, int((max_tok.value or "").strip())))
+        except (TypeError, ValueError):
+            prefs.max_tokens = DEFAULT_MAX_TOKENS
+        max_tok.value = str(prefs.max_tokens)
+        app.store.save_prefs()
+        page.update()
+
+    # ---- system prompt
+    sys_field = ft.TextField(
+        label="System prompt", value=prefs.system_prompt, multiline=True,
+        min_lines=3, max_lines=8, border_radius=R_FIELD, filled=True,
+        on_blur=lambda e: _on_sys(),
+    )
+
+    def _on_sys():
+        prefs.system_prompt = (sys_field.value or "").strip() or DEFAULT_SYSTEM_PROMPT
+        app.store.save_prefs()
+        toast(page, "System prompt saved")
+
+    reset_sys = ft.TextButton(content=ft.Text("Reset to default"),
+                              on_click=lambda e: _reset_sys())
+
+    def _reset_sys():
+        prefs.system_prompt = DEFAULT_SYSTEM_PROMPT
+        sys_field.value = DEFAULT_SYSTEM_PROMPT
+        app.store.save_prefs()
+        page.update()
+
+    # ---- theme
+    theme_seg = ft.SegmentedButton(
+        segments=[ft.Segment(value="dark", icon=ft.Icons.DARK_MODE, label="Dark"),
+                  ft.Segment(value="light", icon=ft.Icons.LIGHT_MODE, label="Light"),
+                  ft.Segment(value="system", icon=ft.Icons.AUTO_AWESOME, label="System")],
+        selected={prefs.theme_mode if prefs.theme_mode in ("dark", "light", "system") else "dark"},
+        allow_empty_selection=False,
+        on_change=lambda e: _on_theme(e),
+    )
+
+    def _on_theme(e):
+        prefs.theme_mode = next(iter(e.control.selected), "dark")
+        app.store.save_prefs()
+        app.apply_theme()
+        app.rebuild_current_view()
+
+    # ---- personalization
+    nick = ft.TextField(
+        label="What should TakGroq call you?", value=prefs.nickname, dense=True,
+        border_radius=R_FIELD, filled=True, on_blur=lambda e: _on_nick())
+
+    def _on_nick():
+        prefs.nickname = (nick.value or "").strip()
+        app.store.save_prefs()
+
+    pers_switch = ft.Switch(value=prefs.personalization_enabled, active_color=accent,
+                            on_change=lambda e: _on_pers(e))
+
+    def _on_pers(e):
+        prefs.personalization_enabled = bool(e.control.value)
+        app.store.save_prefs()
+
+    def about_field(key: str, label: str, hint: str) -> ft.TextField:
+        tf = ft.TextField(label=label, hint_text=hint, dense=True, filled=True,
+                          border_radius=R_FIELD, value=str((prefs.about or {}).get(key, "")),
+                          on_blur=lambda e: _save_about(key, e))
+        return tf
+
+    def _save_about(key: str, e):
+        prefs.about[key] = (e.control.value or "").strip()
+        app.store.save_prefs()
+
+    def style_dd(key: str, label: str) -> ft.Dropdown:
+        dd = ft.Dropdown(
+            label=label, value=str((prefs.style or {}).get(key, "auto")), filled=True,
+            dense=True, border_radius=R_FIELD,
+            options=[ft.DropdownOption(key=k, text=t) for k, t in STYLE_OPTIONS[key]],
+            on_select=lambda e: _save_style(key, e),
+        )
+        return dd
+
+    def _save_style(key: str, e):
+        prefs.style[key] = e.control.value or "auto"
+        app.store.save_prefs()
+
+    tone_dd = style_dd("tone", "Tone")
+    length_dd = style_dd("length", "Reply length")
+    formal_dd = style_dd("formality", "Formality")
+    lang_dd = style_dd("language", "Reply language")
+
+    # ---- Myket card (official Myket intents)
+    def myket_row(icon, label, subtitle, intent_uri, web_url):
+        return ft.ListTile(
+            leading=ft.Icon(icon, color=CYAN if dark else CYAN_DARK, size=20),
+            title=ft.Text(label, size=14),
+            subtitle=ft.Text(subtitle, size=11, color=ft.Colors.ON_SURFACE_VARIANT) if subtitle else None,
+            on_click=lambda e: asyncio.ensure_future(myket_intent(page, intent_uri, web_url)),
+        )
+
+    myket_card = ft.Container(
+        content=ft.Column([
+            ft.Row([
+                ft.Icon(ft.Icons.STOREFRONT, size=18, color=CYAN if dark else CYAN_DARK),
+                ft.Text("Myket", size=13, weight=ft.FontWeight.W_700),
+                ft.Container(expand=True),
+                ft.Text("official store", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+            ]),
+            myket_row(ft.Icons.REFRESH, "Check for update",
+                      "Opens Myket's update dialog (Myket 9.8.9+)",
+                      MYKET_CHECK_UPDATE, MYKET_WEB_APP),
+            myket_row(ft.Icons.STAR_OUTLINE_ROUNDED, "Rate & review TakGroq",
+                      "Opens Myket's rating page",
+                      MYKET_APP_COMMENT, MYKET_WEB_APP),
+            myket_row(ft.Icons.SHOP, "Other apps by this developer",
+                      "Developer page on Myket",
+                      MYKET_DEVELOPER_APPS, MYKET_WEB_DEVELOPER),
+        ], spacing=4),
+        padding=ft.Padding.all(8),
+        bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
+        border_radius=R_CARD,
+    )
+
+    about_card = card(
+        ft.Row([
+            ft.Icon(ft.Icons.INFO_OUTLINE, size=18, color=accent),
+            ft.Text("About", size=13, weight=ft.FontWeight.W_700),
+            ft.Container(expand=True),
+            ft.Text(f"v{APP_VERSION}", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+        ]),
+        ft.Text("TakGroq chats with Groq's ultra-fast AI models from your phone. "
+                "Your API key and chats stay on this device; messages go directly "
+                "to api.groq.com and nowhere else.", size=13,
+                color=ft.Colors.ON_SURFACE_VARIANT),
+        ft.Row([
+            ft.TextButton(content=ft.Text("Groq console"),
+                          on_click=lambda e: asyncio.ensure_future(open_url(page, "https://console.groq.com/keys"))),
+            ft.TextButton(content=ft.Text("Myket page"),
+                          on_click=lambda e: asyncio.ensure_future(open_url(page, MYKET_WEB_APP))),
+        ], spacing=0),
+    )
+
+    return ft.SafeArea(
+        expand=True,
+        content=ft.Column([
+            ft.AppBar(
+                leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                                      on_click=lambda e: app.back()),
+                title=ft.Text("Settings", weight=ft.FontWeight.W_600),
+                center_title=True, bgcolor=ft.Colors.SURFACE,
+            ),
+            ft.ListView([
+                section("API", card(ft.Row([key_status, ft.Container(expand=True), change_key]),
+                                   ft.Row([model_dd, refresh_btn], spacing=8))),
+                section("Generation", card(
+                    ft.Row([ft.Text("Temperature", size=14), ft.Container(expand=True), temp_val]),
+                    temp_slider, max_tok)),
+                section("System prompt", card(sys_field, ft.Row([reset_sys]))),
+                section("Theme", card(theme_seg)),
+                section("Personalization", card(
+                    nick,
+                    ft.Row([ft.Text("Enable personalization", size=14, expand=True), pers_switch]),
+                    ft.Divider(),
+                    *[about_field(k, l, h) for k, l, h in ABOUT_FIELDS],
+                    ft.Divider(),
+                    tone_dd, length_dd, formal_dd, lang_dd,
+                )),
+                section("Myket", myket_card),
+                section("About", about_card),
+                ft.Container(height=24),
+            ], spacing=10, padding=ft.Padding.symmetric(vertical=14, horizontal=16), expand=True),
+        ], spacing=0, expand=True),
+    )
+
+
+# ============================================================ app shell
+class TakApp:
+    def __init__(self, page: ft.Page):
+        self.page = page
+        self.store = Store()
+        self.store.prefs = self.store.load_prefs()
+        self.prefs = self.store.prefs
+        self.models_cache: list[tuple[str, str]] = list(FALLBACK_MODELS)
+        self.view: str = "onboarding"      # onboarding | chats | chat | settings
+        self.current_chat_id: Optional[str] = None
+        self.chat_screen: Optional[ChatScreen] = None
+        self._key_dialog_open = False
+
+        page.title = f"{APP_NAME} {APP_VERSION}"
+        self.apply_theme()
+
+    # ------------------------------------------------------------ theme
+    @property
+    def dark(self) -> bool:
+        mode = self.prefs.theme_mode
+        if mode == "system":
+            return self.page.platform_brightness != ft.Brightness.DARK
+        return mode != "light"
+
+    def apply_theme(self) -> None:
+        self.page.theme = ft.Theme(color_scheme=TAK_DARK if self.dark else TAK_LIGHT)
+        self.page.theme_mode = (ft.ThemeMode.DARK if self.dark else ft.ThemeMode.LIGHT)
+
+    # ------------------------------------------------------------ navigation
+    async def enter_app(self) -> None:
+        """After onboarding: fetch models in background, show chat list."""
+        self.view = "chats"
+        asyncio.ensure_future(self.refresh_models(silent=True))
+        self._render()
+
+    def open_settings(self) -> None:
+        self.view = "settings"
+        self._render()
+
+    def back(self) -> None:
+        if self.view == "settings":
+            self.view = "chats" if self.current_chat_id is None else "chat"
+            self._render()
+        elif self.view == "chat":
+            self.view = "chats"
+            self._render()
+        else:
+            self.view = "chats"
+            self._render()
+
+    async def open_chat(self, chat: Chat) -> None:
+        self.current_chat_id = chat.id
+        self.view = "chat"
+        self.chat_screen = ChatScreen(self, chat)
+        self._render()
+
+    async def open_chat_by_id(self, cid: str) -> None:
+        chat = self.store.load_chat(cid)
+        if chat is None:
+            toast(self.page, "Chat not found", error=True)
+            return
+        await self.open_chat(chat)
+
+    def refresh_chat_list(self) -> None:
+        if self.view == "chats":
+            self._render()
+
+    def rebuild_current_view(self) -> None:
+        self._render()
+
+    # ------------------------------------------------------------ models
+    def set_models(self, models: list[tuple[str, str]]) -> None:
+        self.models_cache = models or list(FALLBACK_MODELS)
+        prefs = self.prefs
+        if prefs.model not in [m for m, _ in self.models_cache]:
+            prefs.model = self.models_cache[0][0]
+            self.store.save_prefs()
+
+    async def refresh_models(self, silent: bool = False) -> None:
+        if not self.prefs.api_key:
+            return
+        try:
+            models = await groq_list_models(self.prefs.api_key, self.prefs.base_url)
+            self.set_models(models)
+            if not silent:
+                toast(self.page, f"{len(models)} models available")
+        except GroqError as ex:
+            if not silent:
+                toast(self.page, ex.message, error=True)
+
+    # ------------------------------------------------------------ dialogs
+    async def show_key_dialog(self) -> None:
+        if self._key_dialog_open:
+            return
+        self._key_dialog_open = True
+        page = self.page
+        prefs = self.prefs
+        tf = ft.TextField(label="Groq API key", value=prefs.api_key, password=True,
+                          can_reveal_password=True, border_radius=R_FIELD, filled=True,
+                          autofocus=True, hint_text="gsk_…",
+                          on_submit=lambda e: asyncio.ensure_future(_save()))
+
+        async def _save():
+            key = (tf.value or "").strip()
+            if not key:
+                return
+            page.pop_dialog()
+            self._key_dialog_open = False
+            if key == prefs.api_key:
+                return
+            prefs.api_key = key
+            prefs.onboarded = True
+            self.store.save_prefs()
+            await self.refresh_models(silent=True)
+
+        def _cancel(_e=None):
+            page.pop_dialog()
+            self._key_dialog_open = False
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Row([ft.Icon(ft.Icons.KEY, color=ACCENT, size=22),
+                          ft.Text("Your Groq API key", weight=ft.FontWeight.W_600)], spacing=8),
+            content=ft.Container(width=320, content=tf),
+            actions=[
+                ft.TextButton(content=ft.Text("Cancel"), on_click=_cancel),
+                ft.FilledButton(content=ft.Text("Save"), on_click=lambda e: asyncio.ensure_future(_save())),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+            on_dismiss=_cancel,
+        )
+        page.show_dialog(dlg)
+
+    # ------------------------------------------------------------ render
+    def _render(self) -> None:
+        prefs = self.prefs
+        if not prefs.onboarded or not prefs.api_key:
+            self.page.clean() if hasattr(self.page, "clean") else None
+            self.page.controls = []
+            self.page.add(build_onboarding(self))
+            self.page.update()
+            return
+        self.page.controls = []
+        if self.view == "settings":
+            self.page.add(build_settings_page(self))
+        elif self.view == "chat" and self.chat_screen is not None:
+            cs = self.chat_screen
+            self.page.add(ft.SafeArea(
+                expand=True,
+                content=ft.Column([
+                    self._chat_appbar(),
+                    cs.msgs_view,
+                    ft.Container(
+                        padding=ft.Padding.symmetric(vertical=6, horizontal=10),
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOW if self.dark else ft.Colors.SURFACE_CONTAINER,
+                        border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE))),
+                        content=ft.Row([cs.composer, cs.stop_btn if cs.streaming else cs.send_btn], spacing=8),
+                    ),
+                ], spacing=0, expand=True),
+            ))
+        else:
+            self.page.add(build_chats_page(self))
+        self.page.update()
+
+    def _chat_appbar(self) -> ft.AppBar:
+        cs = self.chat_screen
+        chat = cs.chat
+
+        def _menu() -> ft.PopupMenuButton:
+            async def _sys_prompt():
+                prompt_dialog(
+                    self.page, "System prompt for this chat",
+                    label="Leave empty to use the global prompt",
+                    value=chat.system_prompt,
+                    on_ok=lambda new: _apply_sys(new),
+                )
+
+            def _apply_sys(new: str):
+                chat.system_prompt = new
+                self.store.save_chat(chat)
+                toast(self.page, "Chat prompt saved")
+
+            async def _export():
+                await copy_text(self.page, self.store.export_markdown(chat))
+
+            def _clear():
+                confirm_dialog(self.page, "Clear messages?",
+                               "All messages in this chat are removed (the chat itself stays).",
+                               yes_text="Clear", on_yes=lambda: _do_clear())
+
+            def _do_clear():
+                chat.messages = []
+                self.store.save_chat(chat)
+                cs.rebuild()
+                self.page.update()
+
+            return ft.PopupMenuButton(
+                icon=ft.Icons.MORE_VERT,
+                icon_color=ft.Colors.ON_SURFACE,
+                items=[
+                    ft.PopupMenuItem(icon=ft.Icons.TUNE, content=ft.Text("Chat system prompt"),
+                                     on_click=lambda e: asyncio.ensure_future(_sys_prompt())),
+                    ft.PopupMenuItem(icon=ft.Icons.CONTENT_COPY, content=ft.Text("Export chat (Markdown)"),
+                                     on_click=lambda e: asyncio.ensure_future(_export())),
+                    ft.PopupMenuItem(icon=ft.Icons.DELETE_SWEEP if hasattr(ft.Icons, "DELETE_SWEEP") else ft.Icons.DELETE_OUTLINE,
+                                     content=ft.Text("Clear messages"),
+                                     on_click=lambda e: _clear()),
+                    ft.PopupMenuItem(icon=ft.Icons.SETTINGS, content=ft.Text("Settings"),
+                                     on_click=lambda e: self.open_settings()),
+                ],
+            )
+
+        return ft.AppBar(
+            leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                                  on_click=lambda e: self.back()),
+            title=ft.Column([
+                ft.Text(chat.title or "New chat", size=17, weight=ft.FontWeight.W_600,
+                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                ft.Text(cs.prefs.model, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=0, tight=True),
+            center_title=False,
+            bgcolor=ft.Colors.SURFACE,
+            actions=[_menu()],
+        )
+
+
+# ============================================================ main
+async def app_main(page: ft.Page):
+    app = TakApp(page)
+    page.on_close = lambda e: None
+    if app.prefs.onboarded and app.prefs.api_key:
+        app.view = "chats"
+        asyncio.ensure_future(app.refresh_models(silent=True))
+    app._render()
+
+
+def main() -> None:
+    ft.run(app_main)
+
+
+if __name__ == "__main__":
+    main()
+
+
