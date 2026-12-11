@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator, Optional
 import flet as ft
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -749,7 +749,10 @@ def prompt_dialog(page: ft.Page, title: str, *, label: str = "", value: str = ""
     dlg = ft.AlertDialog(
         modal=True,
         title=ft.Text(title, weight=ft.FontWeight.W_600),
-        content=ft.Container(width=320, content=tf),
+        # responsive width: fixed 320px + Material dialog insets overflows
+        # screens narrower than ~400px (Flutter striped banner). expand=True
+        # makes the field take whatever width the dialog gets on a phone.
+        content=ft.Container(content=tf, expand=True),
         actions=[
             ft.TextButton("Cancel", on_click=lambda _: page.pop_dialog()),
             ft.FilledButton(content=ft.Text(ok_text), on_click=_ok),
@@ -770,6 +773,105 @@ import flet as ft
 
 
 # ============================================================ message bubble
+_CODE_FENCE_RE = re.compile(r"```([\w+#.-]*)\n(.*?)```", re.S)
+
+
+def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False) -> ft.Control:
+    """Message content: Markdown runs + fenced code rendered as our own
+    code cards (language header + Copy button INSIDE the card, next to
+    the code — not as chips at the end of the bubble)."""
+    content = msg.content if msg.content.strip() else ("▌" if streaming else "")
+    # short plain messages (no code, no newlines, short) measure their
+    # intrinsic width so the bubble can hug the text; anything longer uses
+    # the expanding Markdown (fit_content=False) that forces wrapping.
+    hug = len(content) <= 80 and "\n" not in content and "```" not in content
+    parts: list[ft.Control] = []
+    pos = 0
+    for m in _CODE_FENCE_RE.finditer(content):
+        before = content[pos:m.start()]
+        if before.strip():
+            parts.append(_markdown(before, dark))
+        parts.append(_code_card(m.group(1), m.group(2), dark))
+        pos = m.end()
+    tail = content[pos:]
+    if tail.strip() or not parts:
+        parts.append(_markdown(tail, dark, hug=hug))
+    return ft.Column(parts, spacing=8) if len(parts) > 1 else parts[0]
+
+
+def _markdown(text: str, dark: bool, *, hug: bool = False) -> ft.Markdown:
+    md = ft.Markdown(
+        text, selectable=True,
+        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+        code_theme=_code_theme(dark),
+        code_style_sheet=_code_style_sheet(dark),
+        soft_line_break=True,
+        on_tap_link=lambda e: asyncio.ensure_future(open_url(_current_page(), e.data)),
+    )
+    if not hug:
+        # flet defaults shrink_wrap/fit_content to True, which stops long and
+        # unbroken lines from wrapping — AI replies overflowed the screen
+        # (v1.0.1 bug). False makes the Markdown wrap inside the bubble.
+        md.shrink_wrap = False
+        md.fit_content = False
+    return md
+
+
+def _code_card(lang: str, code: str, dark: bool) -> ft.Container:
+    """ChatGPT/Claude-style code block: a single card with a header bar
+    (language label on the left, Copy button on the right) sitting ON TOP of
+    the dark code surface — the copy affordance lives inside the block,
+    exactly where the code is."""
+    code = code.rstrip("\n")
+    lang = (lang or "").strip().lower() or "code"
+    if dark:
+        bg, header_bg, border = "#0A1017", "#131C27", "#1E2833"
+        fg, dim = "#D8E2EC", "#8FA3B8"
+    else:
+        bg, header_bg, border = "#F0F2F5", "#E6EAF0", "#D5DAE1"
+        fg, dim = "#1A2330", "#5A6675"
+
+    def _copy(_e=None):
+        return asyncio.ensure_future(copy_text(_current_page(), code))
+
+    header = ft.Container(
+        content=ft.Row([
+            ft.Text(lang, size=11, weight=ft.FontWeight.W_700, color=dim),
+            ft.Container(expand=True),
+            ft.TextButton(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.CONTENT_COPY, size=13, color=dim),
+                    ft.Text("Copy", size=11, color=dim, weight=ft.FontWeight.W_600),
+                ], spacing=4),
+                style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=0)),
+                tooltip="Copy code", on_click=_copy,
+            ),
+        ], spacing=4),
+        padding=ft.Padding.symmetric(horizontal=10, vertical=2),
+        bgcolor=header_bg,
+        border=ft.Border.only(bottom=ft.BorderSide(1, border)),
+    )
+    code_view = ft.Container(
+        content=ft.Text(
+            # Flutter wraps Text at word boundaries; only pathologically
+            # long unbroken tokens (>60 chars) would stick out, so break
+            # just those with a zero-width space. Normal code stays clean
+            # for select-and-copy.
+            re.sub(r"\S{61,}", lambda mm: "​".join(mm.group(0)[i:i + 60] for i in range(0, len(mm.group(0)), 60)), code),
+            size=13, font_family="monospace", color=fg,
+            selectable=True, expand=True,
+        ),
+        padding=ft.Padding.all(10),
+        bgcolor=bg,
+    )
+    return ft.Container(
+        content=ft.Column([header, code_view], spacing=0),
+        border=ft.Border.all(1, border),
+        border_radius=ft.BorderRadius.all(10),
+        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+    )
+
+
 def _fmt_ts(ts: float) -> str:
     """Short local timestamp for a bubble: HH:MM (or yesterday's date)."""
     try:
@@ -832,20 +934,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
 
-    body_md = ft.Markdown(
-        msg.content if msg.content.strip() else ("▌" if streaming else ""),
-        selectable=True,
-        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-        code_theme=_code_theme(dark),
-        code_style_sheet=_code_style_sheet(dark),
-        soft_line_break=True,
-        on_tap_link=lambda e: asyncio.ensure_future(open_url(_current_page(), e.data)),
-        # flet defaults shrink_wrap/fit_content to True, which stops long and
-        # unbroken lines from wrapping — AI replies overflowed the screen
-        # (v1.0.1 bug). False makes the Markdown wrap inside the bubble.
-        shrink_wrap=False,
-        fit_content=False,
-    )
+    body = _message_body(msg, dark, streaming=streaming)
 
     chips: list[ft.Control] = []
     if not is_user and msg.model and not streaming:
@@ -864,28 +953,8 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             border_radius=8,
         ))
 
-    # copy button for fenced code blocks (one per block, via the ⋮-free chip row)
-    code_blocks = re.findall(r"```[\w+#-]*\n(.*?)```", msg.content, re.S)
-
-    def _copy_code(code: str):
-        async def _cp(_e=None):
-            await copy_text(_current_page(), code.rstrip("\n"))
-        return _cp
-
-    for i, code in enumerate(code_blocks):
-        chips.append(ft.Container(
-            content=ft.Row([
-                ft.Icon(ft.Icons.CODE, size=10, color=ft.Colors.ON_SECONDARY_CONTAINER),
-                ft.Text(f"Copy code {i + 1}" if len(code_blocks) > 1 else "Copy code",
-                        size=10, color=ft.Colors.ON_SECONDARY_CONTAINER,
-                        weight=ft.FontWeight.W_500),
-            ], spacing=4),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-            bgcolor=ft.Colors.with_opacity(0.12, CYAN if dark else CYAN_DARK),
-            border_radius=8,
-            ink=True,
-            on_click=_copy_code(code),
-        ))
+    # copy affordance for code now lives INSIDE each code card (see
+    # _code_card) — no more "Copy code N" chips cluttering the meta row.
 
     def _act(icon, label, cb):
         return ft.PopupMenuItem(icon=icon, content=ft.Text(label),
@@ -907,26 +976,30 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     )
 
     # meta row as a WRAPPING Row: at phone-portrait widths a plain Row with
-    # timestamp + model chip + edited chip + copy-code chips + menu would
-    # overflow the bubble (Flutter paints a striped overflow banner).
-    # wrap=True flows the chips onto extra lines instead.
+    # timestamp + model chip + edited chip + menu would overflow the bubble
+    # (Flutter paints a striped overflow banner). Wrap flows the chips onto
+    # extra lines instead. `_fmt_ts(...) or _SKIP` keeps falsy values out of
+    # the controls list (a bare "" in a Row is a latent layout error).
+    _SKIP = ft.Container()
     meta_row = ft.Row(
         controls=[_fmt_ts(msg.ts) and ft.Container(
             content=ft.Text(_fmt_ts(msg.ts), size=10, color=ft.Colors.ON_SURFACE_VARIANT),
             padding=ft.Padding.symmetric(horizontal=6, vertical=3),
-        )] + chips + [actions_menu],
+        ) or _SKIP] + chips + [actions_menu],
         spacing=6, run_spacing=4, wrap=True,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
     bubble = ft.Container(
-        content=ft.Column([body_md, meta_row], spacing=6),
+        content=ft.Column([body, meta_row], spacing=6),
         padding=ft.Padding.all(12),
         bgcolor=(err_color or (ft.Colors.with_opacity(0.14, ACCENT) if is_user
                                else ft.Colors.SURFACE_CONTAINER if dark
                                else ft.Colors.SURFACE_CONTAINER_LOW)),
         border_radius=ft.BorderRadius.all(R_BUBBLE),
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.07, ft.Colors.OUTLINE)),
+        # failed sends get a visible error outline, normal bubbles a hairline
+        border=(ft.Border.all(1.25, ft.Colors.ERROR) if msg.error
+                else ft.Border.all(1, ft.Colors.with_opacity(0.07, ft.Colors.OUTLINE))),
         animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
     )
 
@@ -937,9 +1010,32 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     # WRAP its text instead of measuring an unbounded intrinsic width and
     # painting the text off-screen — the portrait-mode "text disappears /
     # doesn't wrap" bug seen at widths below ~800px.
-    # User bubbles: cap at 75% so the right edge keeps a visible gutter
-    # (chat-UX rule); AI bubbles: full width for readability.
+    # BUT expand always fills the share, so a two-word "hi" would become a
+    # fat 75% bar. For short user messages we can restore the hugging look
+    # WITHOUT triggering the raster bug (Markdown in an intrinsic-width
+    # context gets skipped by the flet-web raster at portrait widths):
+    # keep expand=3 (bounded, always paints) but wrap the bubble in a
+    # Row whose END alignment lets the CONTAINER hug while the outer Row
+    # keeps the layout — i.e. paint through an expanding shell, hug with
+    # an inner intrinsic bubble.
+    _needs_wrap = ("\n" in msg.content or len(msg.content) > 80
+                   or "```" in msg.content)
     if is_user:
+        if not _needs_wrap:
+            # short message: inner bubble stays intrinsic (hugs text) inside
+            # a transparent expanding shell — the shell gives the raster a
+            # bounded-width control to paint (v1.0.2 lesson) while the inner
+            # Container aligns right within it.
+            return ft.Row(
+                controls=[
+                    ft.Container(expand=3, alignment=ft.Alignment(1, -1),
+                                 content=bubble),
+                    ft.Container(expand=1),
+                ],
+                spacing=0,
+                vertical_alignment=ft.CrossAxisAlignment.START,
+            )
+        # long/complex message: 3:1 split = 75% bubble + gutter
         bubble.expand = 3
         return ft.Row(
             controls=[ft.Container(expand=1), bubble],
@@ -977,6 +1073,7 @@ class ChatScreen:
             border_radius=24, filled=True, shift_enter=True,
             content_padding=ft.Padding.symmetric(horizontal=16, vertical=12),
             on_submit=lambda e: asyncio.ensure_future(self.send()),
+            on_change=lambda e: self._sync_send_state(),
         )
         self.send_btn = ft.IconButton(
             icon=ft.Icons.SEND_ROUNDED, bgcolor=ACCENT if self.dark else ACCENT_DARK,
@@ -1006,7 +1103,25 @@ class ChatScreen:
             expand=True, auto_scroll=True,
             on_scroll=lambda e: self._on_scroll(e),
         )
+        # composer starts empty: begin with the send button dimmed
+        self.send_btn.disabled = True
+        self.send_btn.bgcolor = ft.Colors.with_opacity(0.30, ft.Colors.OUTLINE)
         self.rebuild()
+
+    def _sync_send_state(self) -> None:
+        """Dim the send button while the composer is empty (affordance, not
+        a hard block — the send() path also guards against empty text)."""
+        try:
+            has_text = bool((self.composer.value or "").strip())
+            enabled_now = not self.send_btn.disabled
+            if has_text != enabled_now:
+                # flet 1.1.4 uses `disabled` (not `enabled`)
+                self.send_btn.disabled = not has_text
+                self.send_btn.bgcolor = ((ACCENT if self.dark else ACCENT_DARK) if has_text
+                                         else ft.Colors.with_opacity(0.30, ft.Colors.OUTLINE))
+                self.page.update()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_scroll(self, e) -> None:
         """Show the jump-to-bottom pill when the user is away from the bottom."""
@@ -1063,8 +1178,16 @@ class ChatScreen:
                     border_radius=20, ink=True,
                     on_click=lambda e: self._suggest("Write code that "),
                 ),
+                ft.Container(
+                    content=ft.Text("Summarize a topic", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                    bgcolor=ft.Colors.SURFACE_CONTAINER,
+                    border_radius=20, ink=True,
+                    on_click=lambda e: self._suggest("Summarize "),
+                ),
             ],
-            alignment=ft.MainAxisAlignment.CENTER, spacing=8,
+            # wrap onto new lines on narrow phones instead of overflowing
+            alignment=ft.MainAxisAlignment.CENTER, spacing=8, run_spacing=8, wrap=True,
         )
         return ft.Container(
             # NO expand=True here — this lives INSIDE a ListView (unbounded
@@ -1113,6 +1236,7 @@ class ChatScreen:
         self.store.save_chat(self.chat)
 
         self.composer.value = ""
+        self._sync_send_state()      # re-dim send after clearing the composer
         self._set_busy(True)
         self.rebuild()
         self._scroll_bottom()
@@ -1401,15 +1525,24 @@ def build_chats_page(app: "TakApp") -> ft.Control:
     )
 
     # ---------------------------------------------------------- tiles
-    def _tile(c: "Chat") -> ft.Control:
-        preview = ""
+    def _preview_text(c: "Chat") -> str:
+        """One clean preview line: raw markdown fences/newlines stripped."""
         try:
             d = json.loads((app.store.chats_dir / (safe_id(c.id) + ".json")).read_text("utf-8"))
             msgs = d.get("messages", [])
-            if msgs:
-                preview = str(msgs[-1].get("content", ""))[:70]
+            if not msgs:
+                return ""
+            raw = str(msgs[-1].get("content", ""))
         except Exception:  # noqa: BLE001
-            preview = ""
+            return ""
+        raw = raw.replace("\r", " ")
+        raw = re.sub(r"```[\w+#.-]*", " ", raw)          # stray fences
+        raw = re.sub(r"[#*_`>~\[\]]", " ", raw)          # md decoration
+        raw = re.sub(r"\s+", " ", raw).strip()           # collapse whitespace
+        return raw[:70] + ("…" if len(raw) > 70 else "")
+
+    def _tile(c: "Chat") -> ft.Control:
+        preview = _preview_text(c)
         leading = ft.Icon(
             (ft.Icons.PUSH_PIN if c.pinned else ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED),
             size=20,
@@ -1519,7 +1652,9 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                             bgcolor=ft.Colors.with_opacity(0.10, CYAN if dark else CYAN_DARK),
                             border_radius=10)] if folder_name else []),
                     ], spacing=6),
-                    ft.Text(preview, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                    ft.Text(preview or "No messages yet", size=12,
+                            color=ft.Colors.ON_SURFACE_VARIANT if preview
+                            else ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT),
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 ], spacing=2, tight=True)),
                 _menu(),
@@ -1662,7 +1797,8 @@ def build_onboarding(app: "TakApp") -> ft.Control:
                             ft.TextButton(content=ft.Text("Get one free at console.groq.com"),
                                           on_click=lambda e: asyncio.ensure_future(
                                               open_url(page, "https://console.groq.com/keys"))),
-                        ], spacing=4),
+                        ], spacing=4, wrap=True,
+                           alignment=ft.MainAxisAlignment.CENTER, run_spacing=2),
                         status,
                     ], spacing=10),
                     padding=ft.Padding.all(16),
@@ -2061,7 +2197,8 @@ class TakApp:
             modal=True,
             title=ft.Row([ft.Icon(ft.Icons.KEY, color=ACCENT, size=22),
                           ft.Text("Your Groq API key", weight=ft.FontWeight.W_600)], spacing=8),
-            content=ft.Container(width=320, content=tf),
+            # responsive width (fixed 320px overflowed narrow phones)
+            content=ft.Container(content=tf, expand=True),
             actions=[
                 ft.TextButton(content=ft.Text("Cancel"), on_click=_cancel),
                 ft.FilledButton(content=ft.Text("Save"), on_click=lambda e: asyncio.ensure_future(_save())),

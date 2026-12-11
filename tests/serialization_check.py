@@ -1,6 +1,6 @@
 """Serialization-contract test using flet's REAL msgpack encoder.
 
-Same guard as v1.0.1 but for the v1.0.2 screens: pack every new/changed
+Same guard as v1.0.1 but for the v1.0.3 screens: pack every new/changed
 control tree with the exact encoder the Android runtime uses. If any
 property contains a set or other unserializable object, msgpack raises
 TypeError — reproducing the on-device crash.
@@ -77,7 +77,7 @@ async def main() -> int:
 
     screens = {}
 
-    # v1.0.2 screens/controls, both themes:
+    # v1.0.3 screens/controls, both themes:
     for dark in (True, False):
         screens[f"bubble_dark={dark}"] = m.message_bubble(chat.messages[1], dark)
         screens[f"bubble_edit_dark={dark}"] = m.message_bubble(
@@ -113,7 +113,7 @@ async def main() -> int:
     if failures:
         print(f"\n{len(failures)} screens CRASH the msgpack packer")
         return 1
-    print("\nALL v1.0.2 SCREENS MSGPACK-SAFE")
+    print("\nALL v1.0.3 SCREENS MSGPACK-SAFE")
     return 0
 
 

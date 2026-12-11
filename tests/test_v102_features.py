@@ -256,26 +256,39 @@ def test_markdown_wraps_long_lines():
 
 
 def test_code_block_theme_aware():
-    """Dark theme must not render white code blocks."""
-    dark_msg = m.Msg(role="assistant", content="```py\nx=1\n```", model="x")
-    mds = []
-    _find_markdowns(m.message_bubble(dark_msg, True), mds)
-    assert mds[0].code_theme == ft.MarkdownCodeTheme.ATOM_ONE_DARK
-    sheet = mds[0].code_style_sheet
-    assert sheet is not None
-    # dark bg, light text
-    assert sheet.codeblock_decoration.bgcolor == "#0A1017"
-    assert sheet.code_text_style.color == "#D8E2EC"
+    """Dark theme must not render white code blocks.
+    v1.0.3: fenced blocks are our own code cards (header + Copy inside),
+    so assert the card's surfaces carry the dark palette."""
+    def find_cards(c, out, depth=0):
+        if depth > 10:
+            return
+        if isinstance(c, ft.Container):
+            for attr in ("bgcolor",):
+                v = getattr(c, attr, None)
+                if v in ("#0A1017", "#131C27", "#F0F2F5", "#E6EAF0"):
+                    out.append(v)
+            b = getattr(c, "border", None)
+        for ch in (getattr(c, "controls", None) or []):
+            find_cards(ch, out, depth + 1)
+        inner = getattr(c, "content", None)
+        if inner is not None and hasattr(inner, "__class__"):
+            find_cards(inner, out, depth + 1)
 
-    mds.clear()
-    _find_markdowns(m.message_bubble(dark_msg, False), mds)
-    assert mds[0].code_theme == ft.MarkdownCodeTheme.GITHUB
-    sheet = mds[0].code_style_sheet
-    assert sheet.codeblock_decoration.bgcolor == "#F0F2F5"
-    assert sheet.code_text_style.color == "#1A2330"
+    dark_msg = m.Msg(role="assistant", content="```py\nx=1\n```", model="x")
+    bgs = []
+    find_cards(m.message_bubble(dark_msg, True), bgs)
+    assert "#0A1017" in bgs, "dark code surface missing"
+    assert "#131C27" in bgs, "dark header surface missing"
+
+    bgs = []
+    find_cards(m.message_bubble(dark_msg, False), bgs)
+    assert "#F0F2F5" in bgs, "light code surface missing"
+    assert "#E6EAF0" in bgs, "light header surface missing"
 
 
 def test_code_copy_chip_present():
+    """v1.0.3: the Copy button lives INSIDE each code card (header bar),
+    with the language label next to it — not as chips at the bubble end."""
     msg = m.Msg(role="assistant",
                 content="Intro\n```python\nprint(1)\n```\nOutro\n```js\nlet a=1\n```",
                 model="x")
@@ -294,4 +307,12 @@ def test_code_copy_chip_present():
 
     texts = []
     collect_texts(b, texts)
-    assert "Copy code 1" in texts and "Copy code 2" in texts
+    # language labels appear in the card headers
+    assert "python" in texts and "js" in texts
+    # code text itself is rendered in the cards
+    assert "print(1)" in texts and "let a=1" in texts
+    # the old end-of-bubble chips are gone
+    assert "Copy code 1" not in texts and "Copy code 2" not in texts
+    # the in-card Copy buttons exist (one per block)
+    labels = [t for t in texts if t == "Copy"]
+    assert len(labels) == 2
