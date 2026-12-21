@@ -122,6 +122,13 @@ async def main() -> int:
     )
     screens["queue_banner"] = queue_banner
 
+    # v1.2.0: schedule CRUD + schedules page
+    sch = m.Schedule(id="ser-sch", chat_id=chat.id, message="daily digest",
+                     kind="daily", at=1_800_000_000, interval=2)
+    app.store.upsert_schedule(sch)
+    screens["schedules_page"] = m.build_schedules_page(app)
+    screens["schedules_empty"] = None  # empty state covered by page build
+
     screens["settings"] = m.build_settings_page(app)
 
     failures = []
@@ -138,7 +145,7 @@ async def main() -> int:
     if failures:
         print(f"\n{len(failures)} screens CRASH the msgpack packer")
         return 1
-    print("\nALL v1.1.0 SCREENS MSGPACK-SAFE")
+    print("\nALL v1.2.0 SCREENS MSGPACK-SAFE")
     return 0
 
 

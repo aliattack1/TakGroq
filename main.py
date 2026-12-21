@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator, Optional
 import flet as ft
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -232,6 +232,70 @@ class Prefs:
 
 
 @dataclass
+class Schedule:
+    """A message to send automatically: once at a set time, or recurring.
+
+    kind: "once"  — fire at next_run, then disable (done=True)
+          "daily" — fire every N days at the same local time
+          "weekly"- fire every N weeks on the same weekday+time
+    Stored in schedules.json so it survives app close; when the app opens,
+    anything overdue fires immediately (catch-up), then the in-app loop
+    handles future runs while the app is open."""
+    id: str = ""
+    chat_id: str = ""              # target chat
+    message: str = ""
+    kind: str = "once"             # once | daily | weekly
+    at: float = 0.0                # "once": fire time; recurring: first fire
+    interval: int = 1              # daily: every N days; weekly: every N weeks
+    enabled: bool = True
+    done: bool = False             # "once" already fired
+    last_run: float = 0.0
+    created: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "chat_id": self.chat_id, "message": self.message,
+                "kind": self.kind, "at": self.at, "interval": self.interval,
+                "enabled": self.enabled, "done": self.done, "last_run": self.last_run,
+                "created": self.created}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Schedule":
+        def _f(name: str, default: float = 0.0) -> float:
+            try:
+                return float(d.get(name) or default)
+            except (TypeError, ValueError):
+                return default
+        return cls(id=str(d.get("id") or uuid.uuid4().hex),
+                   chat_id=str(d.get("chat_id") or ""),
+                   message=str(d.get("message") or ""),
+                   kind=str(d.get("kind") or "once"),
+                   at=_f("at"), interval=max(1, int(_f("interval", 1))),
+                   enabled=bool(d.get("enabled", True)),
+                   done=bool(d.get("done")), last_run=_f("last_run"),
+                   created=_f("created"))
+
+    def next_run(self, now: Optional[float] = None) -> float:
+        """When this schedule should fire next (epoch).
+
+        A recurring schedule that has NEVER fired (last_run=0) and whose
+        anchor is already past fires immediately (catch-up for the first
+        run). One that HAS fired rolls to the next whole interval after
+        its last fire, skipping missed periods while the app was closed."""
+        now = now if now is not None else time.time()
+        if self.kind == "once":
+            return self.at if not self.done else 0.0
+        step = self.interval * (86400.0 if self.kind == "daily" else 604800.0)
+        if not self.at:
+            return 0.0
+        if not self.last_run:
+            return now if self.at <= now else self.at
+        t = self.at
+        while t <= now:
+            t += step
+        return t
+
+
+@dataclass
 class UsageState:
     """Approximate per-model usage: what Groq tells us in x-ratelimit
     headers + usage blocks. Groq's actual limits depend on your plan/org
@@ -306,12 +370,18 @@ class UsageTracker:
         return allu.get(model) or UsageState(model=model)
 
     def record(self, model: str, *, prompt_tokens: int = 0, completion_tokens: int = 0,
-               headers: Optional[dict] = None) -> UsageState:
-        """Add one response's usage + apply the latest rate-limit snapshot."""
+               headers: Optional[dict] = None,
+               count_request: bool = True) -> UsageState:
+        """Add one response's usage + apply the latest rate-limit snapshot.
+
+        count_request=False is used for the header-only snapshot that fires
+        on connect: it refreshes the window numbers but is NOT a request
+        and adds no tokens."""
         allu = self.load_all()
         u = allu.get(model) or UsageState(model=model)
-        u.tokens_used += int(prompt_tokens + completion_tokens)
-        u.requests_used += 1
+        if count_request:
+            u.tokens_used += int(prompt_tokens + completion_tokens)
+            u.requests_used += 1
         u.updated = time.time()
         h = headers or {}
         def _i(name: str) -> Optional[int]:
@@ -382,6 +452,194 @@ def _parse_reset_to_epoch(raw: Optional[str]) -> Optional[float]:
         return None
 
 
+# ================================================================== scheduler
+async def run_scheduled_reply(store: "Store", prefs: "Prefs", chat: "Chat",
+                              text: str, *, on_delta=None) -> "Msg":
+    """Append `text` to `chat` and stream the AI reply — without any UI.
+    Used by the scheduler: works whether or not the chat is open. If
+    `on_delta` is given it is called (throttled by the caller) with the
+    assistant Msg after each text delta so an open chat can repaint."""
+    user_msg = Msg(role="user", content=text)
+    ai_msg = Msg(role="assistant", content="", model=prefs.model or DEFAULT_MODEL)
+    chat.messages += [user_msg, ai_msg]
+    if not chat.title:
+        chat.title = text[:48]
+    store.save_chat(chat)
+    # queued messages are never part of the API history (see ChatScreen._stream)
+    history = [{"role": m.role, "content": m.content}
+               for m in chat.messages
+               if m is not ai_msg and not m.error and not m.queued]
+    buf = ""
+    model = prefs.model or DEFAULT_MODEL
+
+    def _on_usage(pt: int, ct: int, headers: dict, count_request: bool = True) -> None:
+        try:
+            store.usage.record(model, prompt_tokens=pt, completion_tokens=ct,
+                               headers=headers, count_request=count_request)
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        api_messages = build_api_messages(prefs, chat.system_prompt, history)
+        async for delta in groq_stream_chat(
+            api_key=prefs.api_key, model=model, messages=api_messages,
+            base_url=prefs.base_url or GROQ_BASE, max_tokens=prefs.max_tokens,
+            temperature=prefs.temperature, usage_callback=_on_usage,
+        ):
+            buf += delta
+            ai_msg.content = buf
+            if on_delta is not None:
+                on_delta(ai_msg)
+    except GroqError as ex:
+        ai_msg.error = True
+        ai_msg.content = (f"⚠️ {ex.message}" if ex.kind != "aborted"
+                          else (buf + "\n\n*(stopped)*").strip())
+    except Exception as ex:  # noqa: BLE001
+        ai_msg.error = True
+        ai_msg.content = f"⚠️ {ex}"
+    finally:
+        if not ai_msg.content and not ai_msg.error:
+            ai_msg.content = "(empty reply)"
+        store.save_chat(chat)
+    return ai_msg
+
+
+def fmt_next_run(epoch: float, now: Optional[float] = None) -> str:
+    """Human label for a schedule's next fire time."""
+    if not epoch:
+        return "—"
+    now = now if now is not None else time.time()
+    secs = epoch - now
+    if secs < 0:
+        return "overdue"
+    if secs < 90:
+        return f"in {int(secs)}s"
+    if secs < 5400:
+        return f"in {int(secs // 60)}m"
+    if secs < 129600:
+        h = secs / 3600
+        return f"in {h:.1f}h" if h < 10 else f"in {int(h)}h"
+    lt = time.localtime(epoch)
+    if secs < 86400 * 6:
+        return time.strftime("%a %H:%M", lt)
+    return time.strftime("%d %b %H:%M", lt)
+
+
+class Scheduler:
+    """Fires Schedule entries due to run.
+
+    Persistence model: schedules live in schedules.json; while the app is
+    OPEN this loop fires them at the right time. If the app was CLOSED when
+    a schedule came due, the catch-up pass on next launch fires it once and
+    (for recurring kinds) rolls the anchor to the next future slot."""
+
+    TICK = 20.0          # seconds between checks
+
+    def __init__(self, app: "TakApp") -> None:
+        self.app = app
+        self.busy_chats: set = set()    # chat ids with a live (headless) stream
+        self._task = None
+
+    # -------------------------------------------------------------- firing
+    async def _fire(self, sch: Schedule) -> None:
+        app = self.app
+        store = app.store
+        chat = store.load_chat(sch.chat_id) if sch.chat_id else None
+        if chat is None:                       # target chat was deleted
+            sch.enabled = False
+            store.upsert_schedule(sch)
+            return
+        if not app.prefs.api_key:
+            return                              # retry on a later tick
+        # if the user is streaming in this chat in the UI, retry next tick
+        cs = app.chat_screen
+        if cs is not None and cs.chat.id == chat.id and cs.streaming:
+            return
+        if chat.id in self.busy_chats:
+            return
+        self.busy_chats.add(chat.id)
+        try:
+            viewing = cs is not None and cs.chat.id == chat.id
+
+            def _on_delta(ai_msg: Msg) -> None:
+                cs2 = app.chat_screen
+                if (cs2 is not None and cs2.chat.id == chat.id
+                        and not cs2.streaming):
+                    cs2._paint_streaming(ai_msg)
+
+            try:
+                await run_scheduled_reply(store, app.prefs, chat, sch.message,
+                                          on_delta=_on_delta)
+            finally:
+                # refresh UI if the target chat is open (or the list page)
+                cs3 = app.chat_screen
+                if cs3 is not None and cs3.chat.id == chat.id and not cs3.streaming:
+                    cs3.rebuild()
+                    try:
+                        cs3._scroll_bottom()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    app.page.update()
+                app.refresh_chat_list()
+        finally:
+            self.busy_chats.discard(chat.id)
+        # advance the schedule AFTER the attempt (success or error — the
+        # error bubble lands in the chat so nothing fails silently)
+        sch.last_run = time.time()
+        if sch.kind == "once":
+            sch.done = True
+        else:
+            step = sch.interval * (86400.0 if sch.kind == "daily" else 604800.0)
+            t = sch.at
+            now = time.time()
+            while t <= now:
+                t += step
+            sch.at = t
+        store.upsert_schedule(sch)
+        # if the open chat now has queued messages, hand them over
+        cs4 = app.chat_screen
+        if (cs4 is not None and cs4.chat.id == chat.id and not cs4.streaming
+                and cs4._queued_count()):
+            cs4._drain_queue()
+
+    async def check(self) -> int:
+        """Fire everything due; returns how many fired."""
+        now = time.time()
+        fired = 0
+        for sch in self.app.store.load_schedules():
+            if not sch.enabled or sch.done:
+                continue
+            nxt = sch.next_run(now)
+            if nxt and nxt <= now:
+                await self._fire(sch)
+                fired += 1
+        return fired
+
+    # -------------------------------------------------------------- loop
+    async def run(self) -> None:
+        # catch-up pass: anything that came due while the app was closed
+        try:
+            n = await self.check()
+            if n:
+                toast(self.app.page, f"{n} scheduled message{'s' if n != 1 else ''} sent")
+        except Exception:  # noqa: BLE001
+            pass
+        while True:
+            await asyncio.sleep(self.TICK)
+            try:
+                await self.check()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.ensure_future(self.run())
+
+    async def run_now(self, sch: Schedule) -> None:
+        """Manual 'Run now' from the schedules page."""
+        await self._fire(sch)
+
+
 # ================================================================== storage
 def data_dir() -> Path:
     """App-private data dir. On Android: FLET_APP_STORAGE_DATA (set by the
@@ -414,8 +672,38 @@ class Store:
         self.chats_dir.mkdir(parents=True, exist_ok=True)
         self.prefs_path = self.dir / "prefs.json"
         self.folders_path = self.dir / "folders.json"
+        self.schedules_path = self.dir / "schedules.json"
         self._cache: dict[str, Chat] = {}
         self.usage = UsageTracker(self)
+
+    # -------------------------------------------------------- schedules
+    def load_schedules(self) -> list[Schedule]:
+        try:
+            raw = json.loads(self.schedules_path.read_text("utf-8"))
+            items = raw if isinstance(raw, list) else raw.get("schedules", [])
+            out = [Schedule.from_dict(x) for x in items if isinstance(x, dict)]
+        except (OSError, ValueError, TypeError):
+            out = []
+        out.sort(key=lambda s: (s.done, s.next_run() or 1e18))
+        return out
+
+    def save_schedules(self, schedules: list[Schedule]) -> None:
+        self._save(self.schedules_path,
+                   json.dumps({"schedules": [s.to_dict() for s in schedules]},
+                              ensure_ascii=False, indent=1))
+
+    def upsert_schedule(self, sch: Schedule) -> None:
+        schedules = self.load_schedules()
+        for i, s in enumerate(schedules):
+            if s.id == sch.id:
+                schedules[i] = sch
+                break
+        else:
+            schedules.append(sch)
+        self.save_schedules(schedules)
+
+    def delete_schedule(self, sid: str) -> None:
+        self.save_schedules([s for s in self.load_schedules() if s.id != sid])
 
     # ---------------------------------------------------------- folders
     def load_folders(self) -> list[Folder]:
@@ -731,11 +1019,13 @@ async def groq_stream_chat(
             if kind == "end":
                 break
             if kind == "meta":
-                # response headers: snapshot the rate limits immediately
+                # response headers: snapshot the rate limits immediately.
+                # count_request=False — the request count increments only
+                # when the usage block arrives (else it would double-count)
                 resp_headers = {str(k).lower(): str(v) for k, v in (payload or {}).items()}
                 if usage_callback is not None:
                     try:
-                        usage_callback(0, 0, resp_headers)
+                        usage_callback(0, 0, resp_headers, count_request=False)
                     except Exception:  # noqa: BLE001
                         pass
                 continue
@@ -1524,10 +1814,10 @@ class ChatScreen:
         aborted = False
         model = prefs.model or DEFAULT_MODEL
 
-        def _on_usage(pt: int, ct: int, headers: dict) -> None:
+        def _on_usage(pt: int, ct: int, headers: dict, count_request: bool = True) -> None:
             try:
                 self.store.usage.record(model, prompt_tokens=pt, completion_tokens=ct,
-                                         headers=headers)
+                                         headers=headers, count_request=count_request)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1690,7 +1980,136 @@ class ChatScreen:
         asyncio.ensure_future(self._stream(ai_msg))
 
 
-# ============================================================ chats list page
+# ============================================================ schedules page
+def fmt_when_label(sch: Schedule) -> str:
+    """Recurring pattern label: 'Daily', 'Every 3 days', 'Weekly (Mon)'."""
+    if sch.kind == "once":
+        return "One time"
+    if sch.kind == "daily":
+        return "Daily" if sch.interval == 1 else f"Every {sch.interval} days"
+    try:
+        wd = time.strftime("%A", time.localtime(sch.at))
+    except Exception:  # noqa: BLE001
+        wd = ""
+    base = "Weekly" if sch.interval == 1 else f"Every {sch.interval} weeks"
+    return f"{base} ({wd})" if wd else base
+
+
+def build_schedules_page(app: "TakApp") -> ft.Control:
+    """All scheduled messages with enable toggle, Run now and Delete."""
+    page = app.page
+    dark = app.dark
+    accent = ACCENT if dark else ACCENT_DARK
+    schedules = app.store.load_schedules()
+    chats = {c.id: c for c in app.store.list_chats()}
+
+    def _toggle(sch: Schedule, sw: ft.Switch):
+        sch.enabled = bool(sw.value)
+        app.store.upsert_schedule(sch)
+        app.rebuild_current_view()
+
+    def _delete(sch: Schedule):
+        app.store.delete_schedule(sch.id)
+        app.rebuild_current_view()
+
+    def _run(sch: Schedule):
+        async def _go():
+            await app.scheduler.run_now(sch)
+            toast(page, "Scheduled message sent")
+            app.rebuild_current_view()
+        asyncio.ensure_future(_go())
+
+    def _card(sch: Schedule) -> ft.Container:
+        chat = chats.get(sch.chat_id)
+        chat_title = chat.title if chat is not None else "(deleted chat)"
+        overdue = (not sch.done) and sch.next_run() <= time.time()
+        status_color = (ft.Colors.ERROR if overdue else
+                        ft.Colors.ON_SURFACE_VARIANT if sch.enabled else
+                        ft.Colors.OUTLINE)
+        status_text = ("sent ✓" if sch.done else
+                       ("overdue — will send now" if overdue else
+                        ("paused" if not sch.enabled else
+                         fmt_next_run(sch.next_run()))))
+        return ft.Container(
+            padding=ft.Padding.all(14),
+            bgcolor=(ft.Colors.SURFACE_CONTAINER if dark
+                     else ft.Colors.SURFACE_CONTAINER_LOW),
+            border_radius=R_CARD,
+            content=ft.Column([
+                ft.Row([
+                    ft.Icon(ft.Icons.SCHEDULE_SEND if not sch.done
+                            else ft.Icons.CHECK_CIRCLE,
+                            size=18, color=accent),
+                    ft.Column([
+                        ft.Text(fmt_when_label(sch), size=13,
+                                weight=ft.FontWeight.W_700),
+                        ft.Text(chat_title, size=11,
+                               color=ft.Colors.ON_SURFACE_VARIANT),
+                    ], spacing=1, expand=True),
+                    ft.Switch(value=sch.enabled and not sch.done,
+                              on_change=lambda e, s=sch: _toggle(s, e.control)),
+                ], spacing=10),
+                ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                    bgcolor=ft.Colors.with_opacity(0.06, ft.Colors.OUTLINE),
+                    border_radius=8,
+                    content=ft.Text(sch.message[:MAX_INPUT_CHARS],
+                                    size=12, max_lines=2,
+                                    overflow=ft.TextOverflow.ELLIPSIS),
+                ),
+                ft.Row([
+                    ft.Text(status_text, size=11, color=status_color),
+                    ft.Container(expand=True),
+                    *([] if sch.done else [
+                        ft.TextButton(content=ft.Text("Run now", size=12),
+                                      on_click=lambda e, s=sch: _run(s)),
+                    ]),
+                    ft.TextButton(content=ft.Text("Delete", size=12),
+                                  on_click=lambda e, s=sch: _delete(s)),
+                ], spacing=0),
+            ], spacing=8),
+        )
+
+    cards = [_card(s) for s in schedules]
+    if not cards:
+        cards = [ft.Container(
+            padding=ft.Padding.symmetric(vertical=40, horizontal=20),
+            alignment=ft.Alignment.CENTER,
+            content=ft.Column([
+                ft.Icon(ft.Icons.SCHEDULE_SEND, size=52, color=ft.Colors.OUTLINE),
+                ft.Text("No scheduled messages", size=18,
+                        weight=ft.FontWeight.W_600),
+                ft.Text("Open a chat → ⋮ → Schedule message…, or send a message "
+                        "while the AI is replying to queue it.",
+                        size=13, color=ft.Colors.ON_SURFACE_VARIANT,
+                        text_align=ft.TextAlign.CENTER),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+               spacing=6, tight=True),
+        )]
+
+    appbar = ft.AppBar(
+        title=ft.Text("Scheduled messages", weight=ft.FontWeight.W_700, size=20),
+        bgcolor=ft.Colors.SURFACE,
+        leading=ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back",
+                              on_click=lambda e: app.back()),
+        actions=[
+            ft.IconButton(icon=ft.Icons.ADD, tooltip="New schedule",
+                          on_click=lambda e: asyncio.ensure_future(
+                              app.show_schedule_dialog())),
+        ],
+    )
+
+    return ft.SafeArea(
+        expand=True,
+        content=ft.Column([
+            appbar,
+            ft.ListView(cards + [ft.Container(height=16)], expand=True,
+                        padding=ft.Padding.symmetric(horizontal=16, vertical=10),
+                        spacing=10),
+        ], spacing=0, expand=True),
+    )
+
+
 def personalization_summary(prefs) -> str:
     bits = []
     if prefs.nickname:
@@ -1978,6 +2397,8 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         title=ft.Text(APP_NAME, weight=ft.FontWeight.W_700, size=20),
         bgcolor=ft.Colors.SURFACE,
         actions=[
+            ft.IconButton(icon=ft.Icons.SCHEDULE_SEND, tooltip="Scheduled messages",
+                          on_click=lambda e: app.open_schedules()),
             ft.IconButton(icon=ft.Icons.CREATE_NEW_FOLDER, tooltip="New folder",
                           on_click=lambda e: _new_folder()),
             ft.IconButton(icon=ft.Icons.SETTINGS, tooltip="Settings",
@@ -2477,6 +2898,7 @@ class TakApp:
         self.current_chat_id: Optional[str] = None
         self.chat_screen: Optional[ChatScreen] = None
         self._key_dialog_open = False
+        self.scheduler = Scheduler(self)
 
         page.title = f"{APP_NAME} {APP_VERSION}"
         self.apply_theme()
@@ -2501,11 +2923,171 @@ class TakApp:
         """After onboarding: fetch models in background, show chat list."""
         self.view = "chats"
         asyncio.ensure_future(self.refresh_models(silent=True))
+        self.scheduler.start()
         self._render()
 
     def open_settings(self) -> None:
         self.view = "settings"
         self._render()
+
+    def open_schedules(self) -> None:
+        self.view = "schedules"
+        self._render()
+
+    # ------------------------------------------------------------ schedule dialog
+    async def show_schedule_dialog(self, chat: Optional[Chat] = None,
+                                   preset_text: str = "") -> None:
+        """Create a scheduled message: one-time or recurring, for a chat."""
+        page = self.page
+        dark = self.dark
+        accent = ACCENT if dark else ACCENT_DARK
+        # target chat: the one the dialog was opened from, or a picker
+        all_chats = self.store.list_chats()
+        if chat is None:
+            chat = (self.chat_screen.chat if self.chat_screen is not None
+                    else (all_chats[0] if all_chats else None))
+        if chat is None:
+            toast(page, "Create a chat first", error=True)
+            return
+
+        msg_field = ft.TextField(
+            label="Message", value=preset_text, multiline=True, min_lines=1,
+            max_lines=2, border_radius=10,
+            hint_text="What should be sent automatically?")
+
+        # ---- one-time pickers: date + time (local time)
+        now_lt = time.localtime()
+        date_field = ft.TextField(
+            label="Date", value=time.strftime("%Y-%m-%d", now_lt),
+            hint_text="YYYY-MM-DD", border_radius=10, expand=1)
+        time_field = ft.TextField(
+            label="Time", value=time.strftime("%H:%M", now_lt),
+            hint_text="HH:MM (24h)", border_radius=10, expand=1)
+
+        kind_seg = ft.SegmentedButton(
+            selected=["once"],
+            segments=[
+                ft.Segment(value="once", label=ft.Text("One time")),
+                ft.Segment(value="daily", label=ft.Text("Daily")),
+                ft.Segment(value="weekly", label=ft.Text("Weekly")),
+            ],
+            allow_multiple_selection=False, allow_empty_selection=False,
+            on_change=lambda e: _sync_kind(),
+        )
+
+        interval_field = ft.TextField(
+            label="Every N days", value="1", border_radius=10,
+            keyboard_type=ft.KeyboardType.NUMBER)
+
+        chat_dd = ft.Dropdown(
+            label="Chat", value=chat.id, border_radius=10,
+            options=[ft.dropdown.Option(key=c.id, text=c.title[:40])
+                     for c in all_chats[:30]])
+
+        info = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
+
+        def _sync_kind():
+            kind = next(iter(kind_seg.selected))
+            date_field.visible = time_field.visible = (kind == "once")
+            interval_field.visible = (kind == "daily")
+            if kind == "weekly":
+                interval_field.label = "Every N weeks"
+                interval_field.visible = True
+            elif kind == "daily":
+                interval_field.label = "Every N days"
+            _update_info()
+            page.update()
+
+        def _parse_at() -> Optional[float]:
+            """once: date+time -> epoch. daily/weekly: keep today's clock
+            time as the anchor (daily) or this week's day+time (weekly)."""
+            kind = next(iter(kind_seg.selected))
+            try:
+                hh, mm = [int(x) for x in (time_field.value or "").strip().split(":")]
+                if not (0 <= hh < 24 and 0 <= mm < 60):
+                    return None
+                base = time.localtime()
+                anchor = time.mktime((base.tm_year, base.tm_mon, base.tm_mday,
+                                      hh, mm, 0, 0, 0, -1))
+                if kind == "once":
+                    y, mo, d = [int(x) for x in (date_field.value or "").strip().split("-")]
+                    return time.mktime((y, mo, d, hh, mm, 0, 0, 0, -1))
+                if kind == "weekly":
+                    # anchor is today; the weekly step lands on the same weekday
+                    return anchor
+                return anchor
+            except (ValueError, OverflowError):
+                return None
+
+        def _update_info():
+            at = _parse_at()
+            if at is None:
+                info.value = "Enter a valid time (HH:MM) and date."
+            else:
+                info.value = f"First send: {time.strftime('%a %d %b %H:%M', time.localtime(at))}"
+            # only repaint once the dialog is on the page (the initial call
+            # happens while building, before show_dialog)
+            try:
+                if info.page:
+                    info.update()
+                else:
+                    page.update()
+            except Exception:  # noqa: BLE001
+                pass
+
+        msg_field.on_change = lambda e: None
+        time_field.on_change = lambda e: _update_info()
+        date_field.on_change = lambda e: _update_info()
+
+        def _close():
+            page.close_dialog()
+
+        def _save():
+            text = (msg_field.value or "").strip()[:MAX_INPUT_CHARS]
+            if not text:
+                toast(page, "Message is empty", error=True)
+                return
+            kind = next(iter(kind_seg.selected))
+            at = _parse_at()
+            if at is None:
+                toast(page, "Enter a valid time (HH:MM) and date", error=True)
+                return
+            try:
+                interval = max(1, int((interval_field.value or "1").strip() or "1"))
+            except ValueError:
+                interval = 1
+            if kind == "once" and at <= time.time() + 5:
+                toast(page, "Pick a time in the future", error=True)
+                return
+            sch = Schedule(
+                id=uuid.uuid4().hex,
+                chat_id=(chat_dd.value or chat.id),
+                message=text, kind=kind, at=at, interval=interval)
+            self.store.upsert_schedule(sch)
+            self.scheduler.start()      # in case it isn't ticking yet
+            toast(page, "Scheduled ✓ " + fmt_next_run(sch.next_run()))
+            self.rebuild_current_view()
+            _close()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Schedule message", weight=ft.FontWeight.W_700),
+            content=ft.Column([
+                chat_dd, msg_field, kind_seg,
+                ft.Row([date_field, time_field], spacing=8),
+                interval_field, info,
+            ], spacing=10, tight=True, scroll=ft.ScrollMode.AUTO),
+            actions=[
+                ft.TextButton(content=ft.Text("Cancel"), on_click=lambda e: _close()),
+                ft.FilledButton(content=ft.Text("Schedule"),
+                                style=ft.ButtonStyle(bgcolor=accent,
+                                                     color=ft.Colors.WHITE),
+                                on_click=lambda e: _save()),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        _sync_kind()
+        page.show_dialog(dlg)
+
 
     def open_settings_usage(self) -> None:
         """Jump to Settings scrolled to the usage card (from the chat menu)."""
@@ -2534,6 +3116,10 @@ class TakApp:
             self._render()
         elif self.view == "chat":
             self.view = "chats"
+            self._render()
+        elif self.view == "schedules":
+            self.view = "chat" if (self.current_chat_id is not None
+                                   and self.chat_screen is not None) else "chats"
             self._render()
         else:
             self.view = "chats"
@@ -2640,6 +3226,8 @@ class TakApp:
         self.page.controls = []
         if self.view == "settings":
             self.page.add(build_settings_page(self))
+        elif self.view == "schedules":
+            self.page.add(build_schedules_page(self))
         elif self.view == "chat" and self.chat_screen is not None:
             cs = self.chat_screen
             # queue banner: visible only when messages are waiting
@@ -2730,6 +3318,16 @@ class TakApp:
                     ft.PopupMenuItem(icon=ft.Icons.SPEED,
                                      content=ft.Text("Usage & limits"),
                                      on_click=lambda e: self.open_settings_usage()),
+                    ft.PopupMenuItem(icon=ft.Icons.SCHEDULE_SEND,
+                                     content=ft.Text("Schedule message…"),
+                                     on_click=lambda e: asyncio.ensure_future(
+                                         self.show_schedule_dialog(
+                                             chat,
+                                             preset_text=((cs.composer.value or "").strip()
+                                                          if cs is not None else "")))),
+                    ft.PopupMenuItem(icon=ft.Icons.SCHEDULE,
+                                     content=ft.Text("Scheduled messages"),
+                                     on_click=lambda e: self.open_schedules()),
                     ft.PopupMenuItem(icon=ft.Icons.DELETE_SWEEP if hasattr(ft.Icons, "DELETE_SWEEP") else ft.Icons.DELETE_OUTLINE,
                                      content=ft.Text("Clear messages"),
                                      on_click=lambda e: _clear()),
@@ -2759,6 +3357,8 @@ async def app_main(page: ft.Page):
     if app.prefs.onboarded and app.prefs.api_key:
         app.view = "chats"
         asyncio.ensure_future(app.refresh_models(silent=True))
+        # scheduler: fires due/overdue scheduled messages, then keeps ticking
+        app.scheduler.start()
     app._render()
 
 
