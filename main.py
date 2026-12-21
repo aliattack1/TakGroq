@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator, Optional
 import flet as ft
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.1.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -128,16 +128,19 @@ class Msg:
     model: str = ""                # model that produced an assistant reply
     edited: bool = False
     error: bool = False
+    queued: bool = False           # queued while another reply was streaming
 
     def to_dict(self) -> dict:
         return {"role": self.role, "content": self.content, "ts": self.ts,
-                "model": self.model, "edited": self.edited, "error": self.error}
+                "model": self.model, "edited": self.edited, "error": self.error,
+                "queued": self.queued}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Msg":
         return cls(role=str(d.get("role", "user")), content=str(d.get("content", "")),
                    ts=float(d.get("ts") or 0), model=str(d.get("model", "")),
-                   edited=bool(d.get("edited")), error=bool(d.get("error")))
+                   edited=bool(d.get("edited")), error=bool(d.get("error")),
+                   queued=bool(d.get("queued")))
 
 
 @dataclass
@@ -228,6 +231,157 @@ class Prefs:
         return p
 
 
+@dataclass
+class UsageState:
+    """Approximate per-model usage: what Groq tells us in x-ratelimit
+    headers + usage blocks. Groq's actual limits depend on your plan/org
+    and are only knowable per-response, so these are ESTIMATES:
+    - tokens_used/requests_used: cumulative counts this device has made
+    - remaining/limit/reset: from the LAST response's headers (a rolling
+      window snapshot, refreshed after every reply)"""
+    model: str = ""
+    tokens_used: int = 0
+    requests_used: int = 0
+    limit_requests: int = 0
+    limit_tokens: int = 0
+    remaining_requests: int = 0
+    remaining_tokens: int = 0
+    reset_requests: float = 0.0     # epoch seconds of the last-seen reset
+    reset_tokens: float = 0.0
+    updated: float = 0.0
+
+    def to_dict(self) -> dict:
+        return {"model": self.model, "tokens_used": self.tokens_used,
+                "requests_used": self.requests_used,
+                "limit_requests": self.limit_requests,
+                "limit_tokens": self.limit_tokens,
+                "remaining_requests": self.remaining_requests,
+                "remaining_tokens": self.remaining_tokens,
+                "reset_requests": self.reset_requests,
+                "reset_tokens": self.reset_tokens, "updated": self.updated}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "UsageState":
+        u = cls(model=str(d.get("model", "")))
+        for k in ("tokens_used", "requests_used", "limit_requests", "limit_tokens",
+                  "remaining_requests", "remaining_tokens"):
+            try:
+                setattr(u, k, int(d.get(k) or 0))
+            except (TypeError, ValueError):
+                pass
+        for k in ("reset_requests", "reset_tokens", "updated"):
+            try:
+                setattr(u, k, float(d.get(k) or 0))
+            except (TypeError, ValueError):
+                pass
+        return u
+
+
+class UsageTracker:
+    """Persists usage.json (all models) and records data pulled from Groq
+    responses: rate-limit headers come on every response; the usage block
+    (prompt+completion tokens) arrives with the final SSE chunk."""
+
+    def __init__(self, store: "Store") -> None:
+        self.store = store
+
+    def _path(self) -> Path:
+        return self.store.dir / "usage.json"
+
+    def load_all(self) -> dict:
+        try:
+            raw = json.loads(self._path().read_text("utf-8"))
+            return {k: UsageState.from_dict(v) for k, v in raw.items()
+                    if isinstance(v, dict)} if isinstance(raw, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def save_all(self, data: dict) -> None:
+        self.store._save(self._path(),
+                         json.dumps({k: v.to_dict() for k, v in data.items()},
+                                    ensure_ascii=False, indent=1))
+
+    def get(self, model: str) -> UsageState:
+        allu = self.load_all()
+        return allu.get(model) or UsageState(model=model)
+
+    def record(self, model: str, *, prompt_tokens: int = 0, completion_tokens: int = 0,
+               headers: Optional[dict] = None) -> UsageState:
+        """Add one response's usage + apply the latest rate-limit snapshot."""
+        allu = self.load_all()
+        u = allu.get(model) or UsageState(model=model)
+        u.tokens_used += int(prompt_tokens + completion_tokens)
+        u.requests_used += 1
+        u.updated = time.time()
+        h = headers or {}
+        def _i(name: str) -> Optional[int]:
+            raw = h.get(name)
+            try:
+                return int(raw) if raw is not None else None
+            except (TypeError, ValueError):
+                return None
+        # Groq sends x-ratelimit-*-remaining / -limit / -reset headers
+        v = _i("x-ratelimit-remaining-requests")
+        if v is not None:
+            u.remaining_requests = v
+        v = _i("x-ratelimit-remaining-tokens")
+        if v is not None:
+            u.remaining_tokens = v
+        v = _i("x-ratelimit-limit-requests")
+        if v is not None:
+            u.limit_requests = v
+        v = _i("x-ratelimit-limit-tokens")
+        if v is not None:
+            u.limit_tokens = v
+        # reset headers are durations ("1m23s", "2h", "30s") — parse to epoch
+        def _reset(name: str, attr: str) -> None:
+            raw = h.get(name)
+            if not raw:
+                return
+            secs = _parse_duration(str(raw))
+            if secs is not None:
+                setattr(u, attr, time.time() + secs)
+        _reset("x-ratelimit-reset-requests", "reset_requests")
+        _reset("x-ratelimit-reset-tokens", "reset_tokens")
+        allu[model] = u
+        self.save_all(allu)
+        return u
+
+
+def _parse_duration(raw: str) -> Optional[float]:
+    """'2h45m30s' / '30s' / '1m' → seconds."""
+    raw = (raw or "").strip().lower()
+    if not raw:
+        return None
+    if raw.replace(".", "").replace(",", "").isdigit():
+        return float(raw.replace(",", "."))
+    total = 0.0
+    num = ""
+    for ch in raw:
+        if ch.isdigit() or ch in ".,.-":
+            num += ch
+        else:
+            if not num:
+                return None
+            val = float(num.replace(",", "."))
+            unit = ch
+            total += val * {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(unit, 0)
+            num = ""
+    return total if total > 0 else None
+
+
+def _parse_reset_to_epoch(raw: Optional[str]) -> Optional[float]:
+    """Some servers send a UTC timestamp instead of a duration."""
+    if not raw:
+        return None
+    try:
+        v = float(str(raw))
+        # epoch-style reset (Groq uses durations, but be tolerant)
+        return v if v > 10_000_000_000 else (time.time() + v if v >= 0 else None)
+    except ValueError:
+        return None
+
+
 # ================================================================== storage
 def data_dir() -> Path:
     """App-private data dir. On Android: FLET_APP_STORAGE_DATA (set by the
@@ -261,6 +415,7 @@ class Store:
         self.prefs_path = self.dir / "prefs.json"
         self.folders_path = self.dir / "folders.json"
         self._cache: dict[str, Chat] = {}
+        self.usage = UsageTracker(self)
 
     # ---------------------------------------------------------- folders
     def load_folders(self) -> list[Folder]:
@@ -495,12 +650,15 @@ async def groq_stream_chat(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     temperature: float = 0.7,
     stop: Optional[asyncio.Event] = None,
+    usage_callback=None,
 ) -> AsyncIterator[str]:
     """Yield assistant text deltas from Groq's OpenAI-compatible endpoint.
 
     Stdlib-only: the blocking HTTPS call runs in a worker thread; SSE lines
     flow through an asyncio Queue. A set `stop` event cancels mid-stream.
-    """
+    usage_callback(prompt_tokens, completion_tokens, headers_dict) fires once
+    when the response carries usage data (Groq puts it on the final chunk)
+    and again with header-only info right after connect."""
     url = (base_url or GROQ_BASE).rstrip("/") + "/chat/completions"
     body = json.dumps({
         "model": model,
@@ -527,6 +685,11 @@ async def groq_stream_chat(
                     raw = r.read().decode("utf-8", "replace")
                     queue.put_nowait(("err", _friendly_error(r.status, raw)))
                     return
+                # rate-limit headers arrive with the response itself
+                try:
+                    queue.put_nowait(("meta", dict(r.headers)))
+                except Exception:  # noqa: BLE001
+                    pass
                 buf = b""
                 while True:
                     if stop is not None and stop.is_set():
@@ -551,6 +714,8 @@ async def groq_stream_chat(
     loop.run_in_executor(None, _worker)
 
     aborted = False
+    usage_fired = False
+    resp_headers: dict = {}
     try:
         while True:
             if stop is not None and stop.is_set():
@@ -565,6 +730,15 @@ async def groq_stream_chat(
                 raise payload
             if kind == "end":
                 break
+            if kind == "meta":
+                # response headers: snapshot the rate limits immediately
+                resp_headers = {str(k).lower(): str(v) for k, v in (payload or {}).items()}
+                if usage_callback is not None:
+                    try:
+                        usage_callback(0, 0, resp_headers)
+                    except Exception:  # noqa: BLE001
+                        pass
+                continue
             # ("line", str)
             line: str = payload
             if line.startswith("data:"):
@@ -581,6 +755,19 @@ async def groq_stream_chat(
                     e = obj["error"]
                     msg = str((e.get("message") if isinstance(e, dict) else e) or "")[:300]
                     raise GroqError(msg or "Groq reported an error mid-stream.", "error")
+                # final chunk carries usage (OpenAI-style "usage" or Groq's
+                # "x_groq": {"usage": {...}})
+                usage = obj.get("usage")
+                if not usage and isinstance(obj.get("x_groq"), dict):
+                    usage = obj["x_groq"].get("usage")
+                if isinstance(usage, dict) and usage_callback is not None:
+                    try:
+                        pt = int(usage.get("prompt_tokens") or 0)
+                        ct = int(usage.get("completion_tokens") or 0)
+                        usage_callback(pt, ct, resp_headers)
+                        usage_fired = True
+                    except Exception:  # noqa: BLE001
+                        pass
                 choices = obj.get("choices") or []
                 if choices:
                     delta = (choices[0].get("delta") or {}).get("content")
@@ -952,6 +1139,18 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE),
             border_radius=8,
         ))
+    if msg.queued:
+        # queued user message: waiting for the current reply to finish
+        chips.append(ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.HOURGLASS_TOP, size=10, color=ft.Colors.ON_SECONDARY_CONTAINER),
+                ft.Text("queued", size=10, color=ft.Colors.ON_SECONDARY_CONTAINER,
+                        weight=ft.FontWeight.W_500),
+            ], spacing=4),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            bgcolor=ft.Colors.with_opacity(0.12, CYAN if dark else CYAN_DARK),
+            border_radius=8,
+        ))
 
     # copy affordance for code now lives INSIDE each code card (see
     # _code_card) — no more "Copy code N" chips cluttering the meta row.
@@ -1063,6 +1262,8 @@ class ChatScreen:
         self.streaming = False
         self.stop_event: Optional[asyncio.Event] = None
         self._last_paint = 0.0
+        # tooltip reflects the queue mode: while streaming, Send = "queue it"
+        busy_tooltip = "Queue message (reply in progress)"
         # in-place editing state (ChatGPT-style): which msg is being edited
         self.editing_msg: Optional[Msg] = None
         self.edit_draft: str = ""
@@ -1077,8 +1278,7 @@ class ChatScreen:
         )
         self.send_btn = ft.IconButton(
             icon=ft.Icons.SEND_ROUNDED, bgcolor=ACCENT if self.dark else ACCENT_DARK,
-            icon_color="#FFFFFF", tooltip="Send",
-            style=ft.ButtonStyle(shape=ft.CircleBorder()),
+            icon_color="#FFFFFF", tooltip=busy_tooltip, style=ft.ButtonStyle(shape=ft.CircleBorder()),
             on_click=lambda e: asyncio.ensure_future(self.send()),
         )
         self.stop_btn = ft.IconButton(
@@ -1219,13 +1419,28 @@ class ChatScreen:
 
     # ------------------------------------------------------------ send/stream
     async def send(self) -> None:
-        if self.streaming:
-            return
         text = (self.composer.value or "").strip()[:MAX_INPUT_CHARS]
         if not text:
             return
         if not self.prefs.api_key:
             await self.app.show_key_dialog()
+            return
+
+        # ---- queue while a reply is streaming: the message persists to disk
+        # immediately (queued=True), gets sent when the current stream ends,
+        # and survives an app close/reopen.
+        if self.streaming:
+            q_msg = Msg(role="user", content=text, queued=True)
+            self.chat.messages.append(q_msg)
+            if not self.chat.title:
+                self.chat.title = text[:48]
+            self.store.save_chat(self.chat)
+            self.composer.value = ""
+            self._sync_send_state()
+            self.rebuild()
+            self._scroll_bottom()
+            self.page.update()
+            toast(self.page, f"Queued — {self._queued_count()} waiting")
             return
 
         user_msg = Msg(role="user", content=text)
@@ -1245,21 +1460,87 @@ class ChatScreen:
         self.stop_event = asyncio.Event()
         await self._stream(ai_msg)
 
+    # ------------------------------------------------------------ queue
+    def _queued_msgs(self) -> list[Msg]:
+        return [m for m in self.chat.messages if m.role == "user" and m.queued]
+
+    def _queued_count(self) -> int:
+        return len(self._queued_msgs())
+
+    def _pop_next_queued(self) -> Optional[Msg]:
+        for m in self.chat.messages:
+            if m.role == "user" and m.queued:
+                return m
+        return None
+
+    def _drain_queue(self) -> None:
+        """After a stream ends (or on app open): fire the next queued message.
+        Called on the UI loop via asyncio.ensure_future by callers."""
+        if self.streaming:
+            return
+        qm = self._pop_next_queued()
+        if qm is None:
+            return
+        qm.queued = False            # becomes a normal, answered message
+        ai_msg = Msg(role="assistant", content="", model=self.prefs.model)
+        self.chat.messages.append(ai_msg)
+        self.store.save_chat(self.chat)
+        self._set_busy(True)
+        self.rebuild()
+        self._scroll_bottom()
+        self.page.update()
+        self.stop_event = asyncio.Event()
+        asyncio.ensure_future(self._stream(ai_msg))
+
+    def _clear_queue(self) -> None:
+        """Remove all queued (still-unsent) messages from this chat."""
+        had = self._queued_count()
+        if not had:
+            return
+        self.chat.messages = [m for m in self.chat.messages if not m.queued]
+        self.store.save_chat(self.chat)
+        self.rebuild()
+        self.page.update()
+        toast(self.page, f"Cleared {had} queued message{'s' if had != 1 else ''}")
+
+    async def _resume_queue(self) -> None:
+        """App was reopened with queued messages in this chat: show a toast
+        and start dispatching them one by one."""
+        n = self._queued_count()
+        if not n or self.streaming:
+            return
+        toast(self.page, f"Resuming {n} queued message{'s' if n != 1 else ''}")
+        await asyncio.sleep(0.3)     # let the toast + first paint land
+        self._drain_queue()
+
     async def _stream(self, ai_msg: Msg) -> None:
         prefs = self.prefs
+        # queued (not yet dispatched) user messages stay OUT of the API
+        # history; they'll join it when their turn comes
         history = [{"role": m.role, "content": m.content}
-                   for m in self.chat.messages if m is not ai_msg and not m.error]
+                   for m in self.chat.messages
+                   if m is not ai_msg and not m.error and not m.queued]
         buf = ""
         aborted = False
+        model = prefs.model or DEFAULT_MODEL
+
+        def _on_usage(pt: int, ct: int, headers: dict) -> None:
+            try:
+                self.store.usage.record(model, prompt_tokens=pt, completion_tokens=ct,
+                                         headers=headers)
+            except Exception:  # noqa: BLE001
+                pass
+
         try:
             api_messages = build_api_messages(prefs, self.chat.system_prompt, history)
             async for delta in groq_stream_chat(
                 api_key=prefs.api_key,
-                model=prefs.model or DEFAULT_MODEL,
+                model=model,
                 messages=api_messages,
                 base_url=prefs.base_url or GROQ_BASE,
                 max_tokens=prefs.max_tokens, temperature=prefs.temperature,
                 stop=self.stop_event,
+                usage_callback=_on_usage,
             ):
                 buf += delta
                 ai_msg.content = buf
@@ -1285,6 +1566,9 @@ class ChatScreen:
             self.rebuild()
             self.app.refresh_chat_list()
             self.page.update()
+            # auto-process the next queued message, if any (persisted queue)
+            if self._queued_count():
+                self._drain_queue()
 
     def _paint_streaming(self, ai_msg: Msg) -> None:
         """Throttled repaint of only the streaming bubble (>=80ms apart)."""
@@ -1298,7 +1582,8 @@ class ChatScreen:
 
     def _set_busy(self, busy: bool) -> None:
         self.streaming = busy
-        self.composer.disabled = busy
+        # composer STAYS enabled while streaming — typing sends the message
+        # to the persistent queue instead of being blocked
         self.send_btn.visible = not busy
         self.stop_btn.visible = busy
 
@@ -2036,6 +2321,114 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         ], spacing=0),
     )
 
+    # ---- usage & limits (approximate; refreshed after every reply)
+    def _fmt_reset(epoch: float) -> str:
+        if not epoch:
+            return "—"
+        secs = epoch - time.time()
+        if secs <= 0:
+            return "now"
+        if secs < 90:
+            return f"{int(secs)}s"
+        if secs < 5400:
+            return f"{int(secs // 60)}m"
+        if secs < 129600:
+            return f"{int(secs // 3600)}h"
+        return f"{secs / 86400:.1f}d"
+
+    def _usage_bar(label: str, used: int, limit: int, remaining: int,
+                   reset: float, color) -> ft.Control:
+        # with a known limit: show window usage (limit - remaining) of limit;
+        # without one: just the lifetime/remaining numbers
+        if limit:
+            shown = max(0, limit - remaining)
+            pct = min(1.0, shown / limit)
+            right = f"{shown:,} / {limit:,}"
+        else:
+            shown, pct = 0, 0.0
+            right = (f"{used:,} used · {remaining:,} left" if remaining
+                     else f"{used:,} used")
+        return ft.Column([
+            ft.Row([
+                ft.Text(label, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Container(expand=True),
+                ft.Text(right, size=12, weight=ft.FontWeight.W_600),
+            ], spacing=4),
+            ft.ProgressBar(value=pct, height=6, color=color,
+                           bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.OUTLINE)),
+            ft.Text(f"resets in {_fmt_reset(reset)}" if reset else "—",
+                    size=10, color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=4)
+
+    def _usage_card() -> ft.Container:
+        allu = app.store.usage.load_all()
+        cur = prefs.model
+        u = allu.get(cur) or UsageState(model=cur)
+        total_reqs = sum(x.requests_used for x in allu.values())
+        total_toks = sum(x.tokens_used for x in allu.values())
+        others = [x for x in allu.values() if x.model != cur and x.requests_used]
+
+        def _reset_usage():
+            confirm_dialog(page, "Reset usage counters?",
+                           "The device-local counts are cleared. Groq's server-side "
+                           "limits are unaffected.",
+                           danger=False, yes_text="Reset",
+                           on_yes=lambda: _do_reset_usage())
+
+        def _do_reset_usage():
+            app.store.usage.save_all({})
+            toast(page, "Usage counters reset")
+            app.rebuild_current_view()
+
+        kids: list = [
+            ft.Row([
+                ft.Icon(ft.Icons.SPEED, size=18, color=accent),
+                ft.Text(f"Current model: {cur}", size=13, weight=ft.FontWeight.W_700),
+                ft.Container(expand=True),
+                ft.Text("approximate", size=10, color=ft.Colors.ON_SURFACE_VARIANT),
+            ]),
+            ft.Text("Counts replies sent from this device. Groq's rolling rate-limit "
+                    "windows come from each reply's headers and depend on your plan.",
+                    size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.Divider(),
+            _usage_bar("Requests (current window)", u.requests_used, u.limit_requests,
+                       u.remaining_requests, u.reset_requests, accent),
+            _usage_bar("Tokens (current window)", u.tokens_used, u.limit_tokens,
+                       u.remaining_tokens, u.reset_tokens, accent),
+            ft.Divider(),
+            ft.Row([
+                ft.Text("Total, all models:", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Container(expand=True),
+                ft.Text(f"{total_reqs:,} requests · {total_toks:,} tokens",
+                        size=12, weight=ft.FontWeight.W_600),
+            ]),
+        ]
+        for x in others[:4]:
+            kids.append(ft.Row([
+                ft.Text(x.model, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Container(expand=True),
+                ft.Text(f"{x.requests_used:,} req · {x.tokens_used:,} tok",
+                        size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+            ]))
+        if not u.requests_used:
+            kids.append(ft.Row([
+                ft.Icon(ft.Icons.INFO_OUTLINE, size=14, color=accent),
+                ft.Text("No replies yet — send a message to see usage.",
+                        size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=8))
+        kids.append(ft.Row([
+            ft.TextButton(content=ft.Text("Reset counters"),
+                          on_click=lambda e: _reset_usage()),
+        ]))
+        return ft.Container(
+            content=ft.Column(kids, spacing=8),
+            padding=ft.Padding.all(16),
+            bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
+            border_radius=R_CARD,
+        )
+
+    usage_card = _usage_card()
+
     return ft.SafeArea(
         expand=True,
         content=ft.Column([
@@ -2062,6 +2455,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                     tone_dd, length_dd, formal_dd, lang_dd,
                 )),
                 section("Myket", myket_card),
+                section("Usage & limits", usage_card),
                 section("About", about_card),
                 ft.Container(height=24),
             ], spacing=10, padding=ft.Padding.symmetric(vertical=14, horizontal=16), expand=True),
@@ -2113,6 +2507,27 @@ class TakApp:
         self.view = "settings"
         self._render()
 
+    def open_settings_usage(self) -> None:
+        """Jump to Settings scrolled to the usage card (from the chat menu)."""
+        self.open_settings()
+        try:
+            cs = getattr(self, "chat_screen", None)
+            # let the page paint, then scroll the settings list to the bottom
+            # where the Usage & limits card sits
+            def _scroll(_e=None):
+                try:
+                    lv = next((c for c in self.page.controls[0].content.controls
+                               if isinstance(c, ft.ListView)), None)
+                    if lv is not None:
+                        coro = lv.scroll_to(offset=-1, duration=400)
+                        if asyncio.iscoroutine(coro):
+                            asyncio.ensure_future(coro)
+                except Exception:  # noqa: BLE001
+                    pass
+            self.page.run_task(_scroll)
+        except Exception:  # noqa: BLE001
+            pass
+
     def back(self) -> None:
         if self.view == "settings":
             self.view = "chats" if self.current_chat_id is None else "chat"
@@ -2129,6 +2544,11 @@ class TakApp:
         self.view = "chat"
         self.chat_screen = ChatScreen(self, chat)
         self._render()
+        # persisted queue: if this chat has queued messages from a previous
+        # session (app closed while messages were waiting), resume now
+        cs = self.chat_screen
+        if cs._queued_count():
+            asyncio.ensure_future(cs._resume_queue())
 
     async def open_chat_by_id(self, cid: str) -> None:
         chat = self.store.load_chat(cid)
@@ -2222,6 +2642,22 @@ class TakApp:
             self.page.add(build_settings_page(self))
         elif self.view == "chat" and self.chat_screen is not None:
             cs = self.chat_screen
+            # queue banner: visible only when messages are waiting
+            nq = cs._queued_count()
+            queue_banner = ft.Container(
+                visible=bool(nq),
+                padding=ft.Padding.symmetric(vertical=4, horizontal=12),
+                bgcolor=ft.Colors.with_opacity(0.10, CYAN if self.dark else CYAN_DARK),
+                content=ft.Row([
+                    ft.Icon(ft.Icons.HOURGLASS_TOP, size=14,
+                            color=CYAN if self.dark else CYAN_DARK),
+                    ft.Text(f"{nq} message{'s' if nq != 1 else ''} queued — sent when the current reply ends",
+                            size=12, color=ft.Colors.ON_SURFACE_VARIANT, expand=True),
+                    ft.TextButton(content=ft.Text("Clear", size=12),
+                                  tooltip="Remove queued messages",
+                                  on_click=lambda e: cs._clear_queue()),
+                ], spacing=6),
+            )
             self.page.add(ft.SafeArea(
                 expand=True,
                 # NO Stack: flet-web's raster skipped the whole Stack content
@@ -2230,6 +2666,7 @@ class TakApp:
                 # reliably; the jump button sits inside the composer row.
                 content=ft.Column([
                     self._chat_appbar(),
+                    queue_banner,
                     cs.msgs_view,
                     ft.Container(
                         padding=ft.Padding.symmetric(vertical=6, horizontal=10),
@@ -2286,6 +2723,13 @@ class TakApp:
                                      on_click=lambda e: asyncio.ensure_future(_sys_prompt())),
                     ft.PopupMenuItem(icon=ft.Icons.CONTENT_COPY, content=ft.Text("Export chat (Markdown)"),
                                      on_click=lambda e: asyncio.ensure_future(_export())),
+                    ft.PopupMenuItem(icon=ft.Icons.HOURGLASS_TOP,
+                                     content=ft.Text("Clear queued messages"),
+                                     on_click=lambda e: (cs._clear_queue()
+                                                         if cs else None)),
+                    ft.PopupMenuItem(icon=ft.Icons.SPEED,
+                                     content=ft.Text("Usage & limits"),
+                                     on_click=lambda e: self.open_settings_usage()),
                     ft.PopupMenuItem(icon=ft.Icons.DELETE_SWEEP if hasattr(ft.Icons, "DELETE_SWEEP") else ft.Icons.DELETE_OUTLINE,
                                      content=ft.Text("Clear messages"),
                                      on_click=lambda e: _clear()),

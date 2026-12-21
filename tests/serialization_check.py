@@ -1,6 +1,6 @@
 """Serialization-contract test using flet's REAL msgpack encoder.
 
-Same guard as v1.0.1 but for the v1.0.3 screens: pack every new/changed
+Same guard as v1.0.1 but for the v1.1.0 screens: pack every new/changed
 control tree with the exact encoder the Android runtime uses. If any
 property contains a set or other unserializable object, msgpack raises
 TypeError — reproducing the on-device crash.
@@ -72,18 +72,29 @@ async def main() -> int:
                       "wrap test " + "y" * 400, model=m.DEFAULT_MODEL),
         m.Msg(role="assistant", content="⚠️ boom", error=True),
         m.Msg(role="user", content="edited", edited=True),
+        m.Msg(role="user", content="queued while streaming", queued=True),
     ]
     app.store.save_chat(chat)
+    # give the usage tracker real-ish data so the settings card renders bars
+    app.store.usage.record(
+        m.DEFAULT_MODEL, prompt_tokens=120, completion_tokens=80,
+        headers={"x-ratelimit-limit-requests": "30",
+                 "x-ratelimit-remaining-requests": "25",
+                 "x-ratelimit-reset-requests": "1m",
+                 "x-ratelimit-limit-tokens": "7200",
+                 "x-ratelimit-remaining-tokens": "5000",
+                 "x-ratelimit-reset-tokens": "5m30s"})
 
     screens = {}
 
-    # v1.0.3 screens/controls, both themes:
+    # v1.1.0 screens/controls, both themes:
     for dark in (True, False):
         screens[f"bubble_dark={dark}"] = m.message_bubble(chat.messages[1], dark)
         screens[f"bubble_edit_dark={dark}"] = m.message_bubble(
             chat.messages[0], dark, editing=True,
             on_edit_save=lambda: None, on_edit_cancel=lambda: None, edit_value="draft")
         screens[f"error_bubble_dark={dark}"] = m.message_bubble(chat.messages[2], dark)
+        screens[f"queued_bubble_dark={dark}"] = m.message_bubble(chat.messages[4], dark)
         screens[f"empty_state_dark={dark}"] = None  # filled below via ChatScreen
 
     await app.open_chat(chat)
@@ -96,6 +107,20 @@ async def main() -> int:
     app.current_folder = f1.id
     screens["chats_page_filtered"] = m.build_chats_page(app)
     app.current_folder = ""
+
+    # v1.1.0: queue banner row (as built in TakApp._render for a queued chat)
+    nq = len([x for x in chat.messages if x.role == "user" and x.queued])
+    queue_banner = ft.Container(
+        visible=bool(nq),
+        padding=ft.Padding.symmetric(vertical=4, horizontal=12),
+        bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
+        content=ft.Row([
+            ft.Icon(ft.Icons.HOURGLASS_TOP, size=14),
+            ft.Text(f"{nq} message{'s' if nq != 1 else ''} queued", size=12, expand=True),
+            ft.TextButton(content=ft.Text("Clear", size=12)),
+        ], spacing=6),
+    )
+    screens["queue_banner"] = queue_banner
 
     screens["settings"] = m.build_settings_page(app)
 
@@ -113,7 +138,7 @@ async def main() -> int:
     if failures:
         print(f"\n{len(failures)} screens CRASH the msgpack packer")
         return 1
-    print("\nALL v1.0.3 SCREENS MSGPACK-SAFE")
+    print("\nALL v1.1.0 SCREENS MSGPACK-SAFE")
     return 0
 
 
