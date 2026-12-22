@@ -5666,7 +5666,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                                     size=TS_LABEL_SM, color=accent)]
                            if missing and enabled else [] ),
                     ], spacing=2, expand=True),
-                    ft.Switch(value=enabled, on_click=lambda e, pid=p.id: (
+                    ft.Switch(value=enabled, on_change=lambda e, pid=p.id: (
                         app.plugins.set_enabled(pid, e.control.value),
                         toast(page, ("Enabled" if e.control.value else "Disabled")
                               + " — affects new replies"))),
@@ -6237,7 +6237,7 @@ class TakApp:
             fields[spec.key] = f
 
         enable = ft.Switch(value=pm.is_enabled(pid),
-                           on_click=lambda e: (
+                           on_change=lambda e: (
                                pm.set_enabled(pid, e.control.value),
                                page.update()))
 
