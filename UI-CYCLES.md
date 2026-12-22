@@ -1,0 +1,90 @@
+# UI Improvement Cycles — v1.4.0
+
+30 iterative UI cycles on TakGroq. Each cycle: **research** a design principle →
+**apply** it to `main.py` → **check** the result (headless smoke test builds every
+surface; E2E flet-web session on a 412×915 viewport verified with accessibility
+snapshots + screenshot pixel analysis; pytest suite must stay green).
+
+Verification harness:
+- `python3 /home/z/my-project/scripts/ui_smoke_v130.py` — constructs every page (FakePage)
+- `bash /home/z/my-project/scripts/ui_cycle_shoot.sh <out> <theme> [pages]` — seeded
+  data dir, mock Groq API, flet-web session, screenshots at phone width
+- `agent-browser` semantics DOM snapshot — structural text dump of the rendered UI
+
+| # | Cycle | Principle (research) | Status |
+|---|-------|----------------------|--------|
+| 1 | Color system | MD3 color roles + WCAG contrast | ⏳ |
+| 2 | Typography | Consistent type scale, line heights | ⏳ |
+| 3 | Spacing | 4dp baseline grid | ⏳ |
+| 4 | Touch targets | ≥48dp interactive elements | ⏳ |
+| 5 | Shape & elevation | MD3 shape scale, tonal elevation | ⏳ |
+| 6 | Chat list tiles | List-item anatomy (avatar, 2-line, meta) | ⏳ |
+| 7 | Avatars | Circular tonal avatars | ⏳ |
+| 8 | Message bubbles | Grouping + bubble asymmetry | ⏳ |
+| 9 | Code blocks | Header/footer polish, copy feedback | ⏳ |
+| 10 | Composer | Affordances, char budget, actions | ⏳ |
+| 11 | Model picker | Searchable sheet instead of dropdown | ⏳ |
+| 12 | Settings | Section headers, consistent rows | ⏳ |
+| 13 | Dialogs | Title pattern, button hierarchy | ⏳ |
+| 14 | Snackbars | Icon + duration + role colors | ⏳ |
+| 15 | Empty states | Icon-in-circle + CTA pattern | ⏳ |
+| 16 | Theme tones | Per-theme custom hex audit | ⏳ |
+| 17 | Loading states | Skeletons/progress while waiting | ⏳ |
+| 18 | Scroll UX | Find highlight, jump affordance | ⏳ |
+| 19 | Animations | Consistent durations/curves | ⏳ |
+| 20 | Ink & hover | Ripple on all tappable surfaces | ⏳ |
+| 21 | Onboarding | Hero, benefit framing, validation UX | ⏳ |
+| 22 | Schedules | Status color coding, card anatomy | ⏳ |
+| 23 | Usage viz | Threshold colors, compact bars | ⏳ |
+| 24 | Accessibility | Tooltips, semantics, scale | ⏳ |
+| 25 | Responsive | Wide-viewport constraints | ⏳ |
+| 26 | Micro-interactions | Copy check, star, send states | ⏳ |
+| 27 | Iconography | Consistent rounded set + sizes | ⏳ |
+| 28 | Motion polish | Curve/duration normalization | ⏳ |
+| 29 | Consistency lint | Script check: palette/radius/spacing | ⏳ |
+| 30 | Visual regression | Full light+dark sweep, fix stragglers | ⏳ |
+
+Detailed log appended per cycle below.
+
+## Cycle log
+
+### C1 — Color system: theme roles + WCAG AA (done)
+**Research:** MD3 color roles (components reference roles, not raw values);
+ColorArchive dark-mode token guide — elevated surfaces get lighter, not darker.
+**Measured** (scripts/ui_contrast_audit.py, WCAG 2.1): light-theme secondary
+`#0891B2` = **3.08:1** on tiles (fail), light error `#DC2626` = exactly 4.5:1 (fail).
+**Applied:** light secondary/tertiary → `#155E75` (6.1:1), error → `#B91C1C`;
+replaced all 20 `CYAN if dark else CYAN_DARK` conditionals with the
+`ft.Colors.SECONDARY` theme role; removed the raw CYAN constants.
+**Check:** 48 tests + 12/12 smoke; dark & light 412×915 screenshots render
+(93% correct-theme pixels); tiles at consistent 60px pitch.
+
+### C2 — Typography: MD3 type scale tokens (done)
+**Research:** MD3 type scale tokens (m3.material.io/styles/typography) — body L/M/S
+16/14/12, label small 11, title L/M 22/16.
+**Applied:** `TS_*` tokens; 10px→11 (label_small floor), 13→14, 15→16, 17→16,
+18→16/22 by role, 34→32; message sizes setting 13/15/17 → 14/16/18; search
+appbar 18→16; empty-state titles unified to 22.
+**Check:** tests+smoke green; no literal off-scale text sizes remain
+(12/14/11/16/22 only).
+
+### C3 — Spacing: 4dp baseline grid (done)
+**Research:** Material 4/8dp grid (4-point sub-grid for dense components).
+**Applied:** 47 normalizations — paddings 3→4, 6→8, 7→8, 10→12, 14→16;
+spacings 6→8, 10→12, 2→4 (dense badge paddings at 2 stay: intra-chip).
+**Check:** tests+smoke green; remaining `spacing=` values are 0/2/4/8/12 only.
+
+### C4 — Touch targets (done)
+**Research:** MD3/Material minimum 48dp interactive; WCAG 2.5.5 44px.
+**Applied:** Flutter widgets (IconButton/TextButton/Switch) already enforce
+48dp hit areas; hand-built tap surfaces got 40dp height: folder filter chips,
+empty-state suggestion chips, schedule-dialog weekday chips (centered content).
+**Check:** tests+smoke green.
+
+### C5 — Shape & elevation: shape tokens (done)
+**Research:** MD3 shape scale — 4 tooltip, 8 chip, 12 card, 16 FAB/large card,
+28 dialog, full pill.
+**Applied:** tokens R_SM=12, R_XS=8, R_FULL=999; code blocks 10→12, message
+preview 8→12, badges/chips → full pill, dialog fields 10→14, error outline
+1.25→1 hairline.
+**Check:** tests+smoke green; only radii on the scale remain (8/12/14/16/18/24/999).

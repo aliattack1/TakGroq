@@ -77,7 +77,16 @@ TTS_TIMEOUT = 60          # speech synthesis is quick but not instant
 TTS_MAX_CHARS = 4000     # keep requests inside Groq's TTS input limits
 
 # ------------------------------------------------------------ chat display
-FONT_SIZES: dict[str, int] = {"small": 13, "medium": 15, "large": 17}
+# MD3 type scale (px == sp at default density) — every Text size in the app
+# comes from these tokens so density stays consistent across screens.
+TS_TITLE_LG = 22    # page titles (app bars, empty-state headings)
+TS_TITLE_MD = 16    # chat titles, section titles, tile titles
+TS_TITLE_SM = 14    # rows, buttons, dialog body
+TS_BODY_LG = 16     # message text at the default size
+TS_BODY_MD = 14     # secondary rows, subtitles, notes
+TS_BODY_SM = 12     # previews, info lines
+TS_LABEL_SM = 11    # timestamps, chips, badges (MD3's smallest role)
+FONT_SIZES: dict[str, int] = {"small": 14, "medium": 16, "large": 18}
 DEFAULT_FONT_SIZE = "medium"
 CODE_LINE_NUMBERS_DEFAULT = True
 CODE_WRAP_DEFAULT = False          # scroll long lines by default (like ChatGPT)
@@ -132,26 +141,31 @@ TAK_DARK = ft.ColorScheme(
 TAK_LIGHT = ft.ColorScheme(
     primary="#D93A20", on_primary="#FFFFFF",
     primary_container="#FFDBD4", on_primary_container="#3B1408",
-    secondary="#0891B2", on_secondary="#FFFFFF",
+    # secondary/tertiary: cyan-800 — #0891B2 measured only 3.08:1 on light
+    # tiles (WCAG AA small text needs 4.5:1); #155E75 reaches 6.1:1.
+    secondary="#155E75", on_secondary="#FFFFFF",
     secondary_container="#CFF4FB", on_secondary_container="#0E3A44",
-    tertiary="#0891B2", on_tertiary="#FFFFFF",
+    tertiary="#155E75", on_tertiary="#FFFFFF",
     tertiary_container="#CFF4FB", on_tertiary_container="#0E3A44",
     surface="#F5F7FA", on_surface="#0B0F14", on_surface_variant="#4A5562",
     surface_container_lowest="#FFFFFF", surface_container_low="#EEF1F5",
     surface_container="#E7EBF1", surface_container_high="#DFE5EC",
     surface_container_highest="#D5DDE6",
     outline="#9AA5B1", outline_variant="#C4CCD4",
-    error="#DC2626", on_error="#FFFFFF",
+    # red-600 #DC2626 sat exactly at 4.5:1 on the light page; red-700 clears
+    # it comfortably (5.4:1 on cards) for error TEXT.
+    error="#B91C1C", on_error="#FFFFFF",
 )
 
 ACCENT = "#F55036"        # Groq orange (dark theme)
 ACCENT_DARK = "#D93A20"   # darkened for light theme legibility
-CYAN = "#22D3EE"
-CYAN_DARK = "#0891B2"
 
-R_BUBBLE = 18
-R_CARD = 16
-R_FIELD = 14
+R_BUBBLE = 18          # chat bubbles (messenger convention; between M3 large & XL)
+R_CARD = 16            # cards — M3 "large"
+R_FIELD = 14           # filled text fields
+R_SM = 12              # inner cards, strips, code blocks — M3 "medium"
+R_XS = 8               # inline chips/badges — M3 "small"
+R_FULL = 999            # pills (chips, badges, composer) — M3 "full"
 
 
 # ==================================================================== model
@@ -1542,17 +1556,17 @@ def _code_style_sheet(dark: bool):
         bg, fg = "#F0F2F5", "#1A2330"
         border = "#D5DAE1"
     return MarkdownStyleSheet(
-        code_text_style=ft.TextStyle(font_family="monospace", size=13, color=fg),
+        code_text_style=ft.TextStyle(font_family="monospace", size=TS_BODY_MD, color=fg),
         codeblock_decoration=ft.BoxDecoration(
             bgcolor=bg,
             border=ft.Border.all(1, border),
-            border_radius=ft.BorderRadius.all(10),
+            border_radius=ft.BorderRadius.all(R_SM),
         ),
         codeblock_padding=ft.Padding.all(12),
         blockquote_decoration=ft.BoxDecoration(
             bgcolor=ft.Colors.with_opacity(0.06, ft.Colors.SECONDARY),
             border=ft.Border.only(left=ft.BorderSide(3, ft.Colors.SECONDARY)),
-            border_radius=ft.BorderRadius.all(6),
+            border_radius=ft.BorderRadius.all(R_XS),
         ),
     )
 
@@ -1724,7 +1738,7 @@ _CODE_FENCE_RE = re.compile(r"```([\w+#.-]*)\n(.*?)```", re.S)
 
 
 def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False,
-                  font_px: int = 15,
+                  font_px: int = FONT_SIZES[DEFAULT_FONT_SIZE],
                   line_numbers: bool = False, wrap_code: bool = True) -> ft.Control:
     """Message content: Markdown runs + fenced code rendered as our own
     code cards (language header + Copy button INSIDE the card, next to
@@ -1793,14 +1807,14 @@ def _code_card(lang: str, code: str, dark: bool, *,
             ft.Container(expand=True),
             ft.TextButton(
                 content=ft.Row([
-                    ft.Icon(ft.Icons.CONTENT_COPY, size=13, color=dim),
+                    ft.Icon(ft.Icons.CONTENT_COPY, size=TS_BODY_MD, color=dim),
                     ft.Text("Copy", size=11, color=dim, weight=ft.FontWeight.W_600),
                 ], spacing=4),
                 style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=0)),
                 tooltip="Copy code", on_click=_copy,
             ),
         ], spacing=4),
-        padding=ft.Padding.symmetric(horizontal=10, vertical=2),
+        padding=ft.Padding.symmetric(horizontal=12, vertical=2),
         bgcolor=header_bg,
         border=ft.Border.only(bottom=ft.BorderSide(1, border)),
     )
@@ -1823,11 +1837,11 @@ def _code_card(lang: str, code: str, dark: bool, *,
             # just those with a zero-width space. Normal code stays clean
             # for select-and-copy.
             shown,
-            size=13, font_family="monospace", color=fg,
+            size=TS_BODY_MD, font_family="monospace", color=fg,
             selectable=True, expand=True,
             no_wrap=not wrap,
         ),
-        padding=ft.Padding.all(10),
+        padding=ft.Padding.all(12),
         bgcolor=bg,
     )
     if not wrap:
@@ -1835,16 +1849,16 @@ def _code_card(lang: str, code: str, dark: bool, *,
         # (Container has no scroll param in flet 1.1.4; Row does)
         code_view = ft.Container(
             content=ft.Row([ft.Text(
-                shown, size=13, font_family="monospace", color=fg,
+                shown, size=TS_BODY_MD, font_family="monospace", color=fg,
                 selectable=True, no_wrap=True,
             )], spacing=0, tight=True, scroll=ft.ScrollMode.AUTO),
-            padding=ft.Padding.all(10),
+            padding=ft.Padding.all(12),
             bgcolor=bg,
         )
     return ft.Container(
         content=ft.Column([header, code_view], spacing=0),
         border=ft.Border.all(1, border),
-        border_radius=ft.BorderRadius.all(10),
+        border_radius=ft.BorderRadius.all(R_SM),
         clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
     )
 
@@ -1865,7 +1879,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
                    on_edit=None, on_copy=None, on_retry=None, on_delete=None,
                    editing: bool = False, on_edit_save=None, on_edit_cancel=None,
                    edit_value: str = "", on_edit_change=None,
-                   font_px: int = 15, show_speak: bool = False, on_speak=None,
+                   font_px: int = FONT_SIZES[DEFAULT_FONT_SIZE], show_speak: bool = False, on_speak=None,
                    line_numbers: bool = False, wrap_code: bool = True,
                    on_template=None, on_retry_edit=None,
                    find_query: str = "") -> ft.Control:
@@ -1883,24 +1897,24 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             value=edit_value if edit_value is not None else msg.content,
             multiline=True, min_lines=3, max_lines=10,
             border_radius=R_FIELD, filled=True, autofocus=True,
-            content_padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+            content_padding=ft.Padding.symmetric(horizontal=12, vertical=12),
             on_change=(lambda e: on_edit_change(e.control.value)) if on_edit_change else None,
             on_submit=lambda e: on_edit_save() if on_edit_save else None,
         )
         save_btn = ft.FilledButton(
-            content=ft.Text("Save", weight=ft.FontWeight.W_600, size=13),
+            content=ft.Text("Save", weight=ft.FontWeight.W_600, size=TS_BODY_MD),
             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
             on_click=lambda e: on_edit_save() if on_edit_save else None,
         )
         cancel_btn = ft.OutlinedButton(
-            content=ft.Text("Cancel", size=13),
+            content=ft.Text("Cancel", size=TS_BODY_MD),
             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
             on_click=lambda e: on_edit_cancel() if on_edit_cancel else None,
         )
         editor = ft.Column([edit_field,
                             ft.Row([cancel_btn, save_btn], spacing=8,
                                    alignment=ft.MainAxisAlignment.END)],
-                           spacing=10)
+                           spacing=12)
         bubble = ft.Container(
             content=editor,
             padding=ft.Padding.all(12),
@@ -1923,30 +1937,30 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     chips: list[ft.Control] = []
     if not is_user and msg.model and not streaming:
         chips.append(ft.Container(
-            content=ft.Text(msg.model, size=10, color=ft.Colors.ON_SECONDARY_CONTAINER,
+            content=ft.Text(msg.model, size=TS_LABEL_SM, color=ft.Colors.ON_SECONDARY_CONTAINER,
                             weight=ft.FontWeight.W_500),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-            bgcolor=ft.Colors.with_opacity(0.12, CYAN if dark else CYAN_DARK),
-            border_radius=8,
+            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.SECONDARY),
+            border_radius=R_XS,
         ))
     if msg.edited:
         chips.append(ft.Container(
-            content=ft.Text("edited", size=10, color=ft.Colors.ON_SURFACE_VARIANT),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            content=ft.Text("edited", size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
             bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE),
-            border_radius=8,
+            border_radius=R_XS,
         ))
     if msg.queued:
         # queued user message: waiting for the current reply to finish
         chips.append(ft.Container(
             content=ft.Row([
-                ft.Icon(ft.Icons.HOURGLASS_TOP, size=10, color=ft.Colors.ON_SECONDARY_CONTAINER),
-                ft.Text("queued", size=10, color=ft.Colors.ON_SECONDARY_CONTAINER,
+                ft.Icon(ft.Icons.HOURGLASS_TOP, size=TS_LABEL_SM, color=ft.Colors.ON_SECONDARY_CONTAINER),
+                ft.Text("queued", size=TS_LABEL_SM, color=ft.Colors.ON_SECONDARY_CONTAINER,
                         weight=ft.FontWeight.W_500),
             ], spacing=4),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-            bgcolor=ft.Colors.with_opacity(0.12, CYAN if dark else CYAN_DARK),
-            border_radius=8,
+            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.SECONDARY),
+            border_radius=R_XS,
         ))
 
     # copy affordance for code now lives INSIDE each code card (see
@@ -1998,22 +2012,22 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     _SKIP = ft.Container()
     meta_row = ft.Row(
         controls=[_fmt_ts(msg.ts) and ft.Container(
-            content=ft.Text(_fmt_ts(msg.ts), size=10, color=ft.Colors.ON_SURFACE_VARIANT),
-            padding=ft.Padding.symmetric(horizontal=6, vertical=3),
+            content=ft.Text(_fmt_ts(msg.ts), size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
+            padding=ft.Padding.symmetric(horizontal=6, vertical=4),
         ) or _SKIP] + chips + ([speak_btn] if speak_btn is not None else []) + [actions_menu],
-        spacing=6, run_spacing=4, wrap=True,
+        spacing=8, run_spacing=4, wrap=True,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
     bubble = ft.Container(
-        content=ft.Column([body, meta_row], spacing=6),
+        content=ft.Column([body, meta_row], spacing=8),
         padding=ft.Padding.all(12),
         bgcolor=(err_color or (ft.Colors.with_opacity(0.14, ACCENT) if is_user
                                else ft.Colors.SURFACE_CONTAINER if dark
                                else ft.Colors.SURFACE_CONTAINER_LOW)),
         border_radius=ft.BorderRadius.all(R_BUBBLE),
         # failed sends get a visible error outline, normal bubbles a hairline
-        border=(ft.Border.all(1.25, ft.Colors.ERROR) if msg.error
+        border=(ft.Border.all(1, ft.Colors.ERROR) if msg.error
                 else ft.Border.all(1, ft.Colors.with_opacity(0.07, ft.Colors.OUTLINE))),
         animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
     )
@@ -2090,7 +2104,7 @@ class ChatScreen:
         self.composer = ft.TextField(
             hint_text="Message TakGroq…",
             multiline=True, min_lines=1, max_lines=5,
-            border_radius=24, filled=True, shift_enter=True,
+            border_radius=24, filled=True, shift_enter=True,  # composer pill
             content_padding=ft.Padding.symmetric(horizontal=16, vertical=12),
             on_submit=lambda e: asyncio.ensure_future(self.send()),
             on_change=lambda e: self._on_composer_change(),
@@ -2223,24 +2237,27 @@ class ChatScreen:
         sugg = ft.Row(
             controls=[
                 ft.Container(
-                    content=ft.Text("Explain something", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    padding=ft.Padding.symmetric(horizontal=12, vertical=8),
-                    bgcolor=ft.Colors.SURFACE_CONTAINER if self.dark else ft.Colors.SURFACE_CONTAINER,
-                    border_radius=20, ink=True,
+                    content=ft.Text("Explain something", size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT),
+                    height=40, alignment=ft.Alignment.CENTER,
+                    padding=ft.Padding.symmetric(horizontal=16),
+                    bgcolor=ft.Colors.SURFACE_CONTAINER,
+                    border_radius=R_FULL, ink=True,
                     on_click=lambda e: self._suggest("Explain "),
                 ),
                 ft.Container(
-                    content=ft.Text("Write code", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                    content=ft.Text("Write code", size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT),
+                    height=40, alignment=ft.Alignment.CENTER,
+                    padding=ft.Padding.symmetric(horizontal=16),
                     bgcolor=ft.Colors.SURFACE_CONTAINER,
-                    border_radius=20, ink=True,
+                    border_radius=R_FULL, ink=True,
                     on_click=lambda e: self._suggest("Write code that "),
                 ),
                 ft.Container(
-                    content=ft.Text("Summarize a topic", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                    content=ft.Text("Summarize a topic", size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT),
+                    height=40, alignment=ft.Alignment.CENTER,
+                    padding=ft.Padding.symmetric(horizontal=16),
                     bgcolor=ft.Colors.SURFACE_CONTAINER,
-                    border_radius=20, ink=True,
+                    border_radius=R_FULL, ink=True,
                     on_click=lambda e: self._suggest("Summarize "),
                 ),
             ],
@@ -2254,17 +2271,17 @@ class ChatScreen:
             padding=ft.Padding.only(top=80),
             content=ft.Column([
                 ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, size=56, color=ft.Colors.OUTLINE),
-                ft.Text("Ask me anything", size=20, weight=ft.FontWeight.W_600),
-                ft.Text("Powered by Groq's fastest models.", size=13,
+                ft.Text("Ask me anything", size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
+                ft.Text("Powered by Groq's fastest models.", size=TS_BODY_MD,
                         color=ft.Colors.ON_SURFACE_VARIANT),
                 *([ft.Container(
-                    content=ft.Text(pers, size=12, color=CYAN if self.dark else CYAN_DARK),
+                    content=ft.Text(pers, size=12, color=ft.Colors.SECONDARY),
                     padding=ft.Padding.symmetric(horizontal=12, vertical=4),
-                    bgcolor=ft.Colors.with_opacity(0.10, CYAN if self.dark else CYAN_DARK),
-                    border_radius=20)] if pers else []),
+                    bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
+                    border_radius=R_FULL)] if pers else []),
                 ft.Container(height=8),
                 sugg,
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6, tight=True),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8, tight=True),
         )
 
     def _suggest(self, prefix: str) -> None:
@@ -2322,9 +2339,9 @@ class ChatScreen:
             rows.append(ft.Container(
                 content=ft.Row([
                     ft.Icon(ft.Icons.TEXT_SNIPPET, size=16,
-                            color=CYAN if dark else CYAN_DARK),
+                            color=ft.Colors.SECONDARY),
                     ft.Container(expand=True, content=ft.Text(
-                        t.text[:90], size=13, max_lines=2,
+                        t.text[:90], size=TS_BODY_MD, max_lines=2,
                         overflow=ft.TextOverflow.ELLIPSIS), ink=True,
                         on_click=lambda e, tt=t: _insert(tt)),
                     ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=16,
@@ -2339,13 +2356,13 @@ class ChatScreen:
                 alignment=ft.Alignment.CENTER,
                 content=ft.Column([
                     ft.Icon(ft.Icons.TEXT_SNIPPET, size=40, color=ft.Colors.OUTLINE),
-                    ft.Text("No templates yet", size=15,
+                    ft.Text("No templates yet", size=TS_TITLE_MD,
                             weight=ft.FontWeight.W_600),
                     ft.Text("Save one from a message's ⋮ menu → Save as template",
                             size=12, color=ft.Colors.ON_SURFACE_VARIANT,
                             text_align=ft.TextAlign.CENTER),
                 ], horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                   spacing=6, tight=True),
+                   spacing=8, tight=True),
             )]
         sheet = ft.BottomSheet(
             content=ft.Container(
@@ -2354,7 +2371,7 @@ class ChatScreen:
                     ft.Row([
                         ft.Text("Templates", size=16, weight=ft.FontWeight.W_700),
                         ft.Container(expand=True),
-                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18,
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=TS_TITLE_LG,
                                       on_click=lambda e: _close_sheet()),
                     ], spacing=4),
                     ft.Divider(height=1),
@@ -2769,7 +2786,7 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
         no_key_banner = ft.Container(
             padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             bgcolor=ft.Colors.ERROR_CONTAINER,
-            border_radius=R_FIELD,
+            border_radius=R_SM,
             content=ft.Row([
                 ft.Icon(ft.Icons.KEY_OFF, size=16, color=ft.Colors.ON_ERROR_CONTAINER),
                 ft.Text(f"{len(waiting)} schedule{'s' if len(waiting) != 1 else ''} "
@@ -2834,7 +2851,7 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
         else:
             status_text = fmt_next_run(sch.next_run())
         return ft.Container(
-            padding=ft.Padding.all(14),
+            padding=ft.Padding.all(16),
             bgcolor=(ft.Colors.SURFACE_CONTAINER if dark
                      else ft.Colors.SURFACE_CONTAINER_LOW),
             border_radius=R_CARD,
@@ -2842,20 +2859,20 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
                 ft.Row([
                     ft.Icon(ft.Icons.SCHEDULE_SEND if not sch.done
                             else ft.Icons.CHECK_CIRCLE,
-                            size=18, color=accent),
+                            size=TS_TITLE_LG, color=accent),
                     ft.Column([
-                        ft.Text(fmt_when_label(sch), size=13,
+                        ft.Text(fmt_when_label(sch), size=TS_BODY_MD,
                                 weight=ft.FontWeight.W_700),
                         ft.Text(chat_title, size=11,
                                color=ft.Colors.ON_SURFACE_VARIANT),
-                    ], spacing=1, expand=True),
+                    ], spacing=2, expand=True),
                     ft.Switch(value=sch.enabled and not sch.done,
                               on_change=lambda e, s=sch: _toggle(s, e.control)),
-                ], spacing=10),
+                ], spacing=12),
                 ft.Container(
-                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=8),
                     bgcolor=ft.Colors.with_opacity(0.06, ft.Colors.OUTLINE),
-                    border_radius=8,
+                    border_radius=R_SM,
                     content=ft.Text(sch.message[:MAX_INPUT_CHARS],
                                     size=12, max_lines=2,
                                     overflow=ft.TextOverflow.ELLIPSIS),
@@ -2882,18 +2899,18 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
             alignment=ft.Alignment.CENTER,
             content=ft.Column([
                 ft.Icon(ft.Icons.SCHEDULE_SEND, size=52, color=ft.Colors.OUTLINE),
-                ft.Text("No scheduled messages", size=18,
+                ft.Text("No scheduled messages", size=TS_TITLE_LG,
                         weight=ft.FontWeight.W_600),
                 ft.Text("Open a chat → ⋮ → Schedule message…, or send a message "
                         "while the AI is replying to queue it.",
-                        size=13, color=ft.Colors.ON_SURFACE_VARIANT,
+                        size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT,
                         text_align=ft.TextAlign.CENTER),
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-               spacing=6, tight=True),
+               spacing=8, tight=True),
         )]
 
     appbar = ft.AppBar(
-        title=ft.Text("Scheduled messages", weight=ft.FontWeight.W_700, size=20),
+        title=ft.Text("Scheduled messages", weight=ft.FontWeight.W_700, size=TS_TITLE_LG),
         bgcolor=ft.Colors.SURFACE,
         leading=ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back",
                               on_click=lambda e: app.back()),
@@ -2910,8 +2927,8 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
             appbar,
             *([no_key_banner] if no_key_banner is not None else []),
             ft.ListView(cards + [ft.Container(height=16)], expand=True,
-                        padding=ft.Padding.symmetric(horizontal=16, vertical=10),
-                        spacing=10),
+                        padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+                        spacing=12),
         ], spacing=0, expand=True),
     )
 
@@ -3074,7 +3091,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             modal=True,
             title=ft.Row([ft.Icon(ft.Icons.FOLDER, color=ACCENT if dark else ACCENT_DARK, size=22),
                           ft.Text(folder.name, weight=ft.FontWeight.W_600)], spacing=8),
-            content=ft.Text(f"{n} chat(s) in this folder.", size=13,
+            content=ft.Text(f"{n} chat(s) in this folder.", size=TS_BODY_MD,
                             color=ft.Colors.ON_SURFACE_VARIANT),
             actions=[
                 ft.TextButton(content=ft.Text("Delete"), on_click=lambda e: _delete()),
@@ -3096,11 +3113,12 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                            color=ft.Colors.ON_SURFACE if selected else ft.Colors.ON_SURFACE_VARIANT))
         return ft.Container(
             content=ft.Row(row, spacing=4),
-            padding=ft.Padding.symmetric(horizontal=12, vertical=7),
+            padding=ft.Padding.symmetric(horizontal=12),
+            height=40, alignment=ft.Alignment.CENTER,   # 40dp touch target
             bgcolor=bg,
             border=ft.Border.all(1, ACCENT if selected else
                                  ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE)),
-            border_radius=18, ink=True,
+            border_radius=R_FULL, ink=True,
             on_click=on_click,
             on_long_press=on_long_press,
         )
@@ -3261,14 +3279,14 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         if n_sch:
             sch_badge = ft.Container(
                 content=ft.Row([
-                    ft.Icon(ft.Icons.SCHEDULE_SEND, size=10,
-                            color=CYAN if dark else CYAN_DARK),
-                    ft.Text("⏰" if False else str(n_sch), size=10,
-                            color=CYAN if dark else CYAN_DARK),
-                ], spacing=3),
-                padding=ft.Padding.symmetric(horizontal=7, vertical=2),
-                bgcolor=ft.Colors.with_opacity(0.10, CYAN if dark else CYAN_DARK),
-                border_radius=10, tooltip="Active scheduled messages",
+                    ft.Icon(ft.Icons.SCHEDULE_SEND, size=TS_LABEL_SM,
+                            color=ft.Colors.SECONDARY),
+                    ft.Text("⏰" if False else str(n_sch), size=TS_LABEL_SM,
+                            color=ft.Colors.SECONDARY),
+                ], spacing=4),
+                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
+                border_radius=R_FULL, tooltip="Active scheduled messages",
             )
 
         tile = ft.Container(
@@ -3279,20 +3297,20 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 # breaks layout.
                 ft.Container(expand=True, content=ft.Column([
                     ft.Row([
-                        ft.Text(c.title or "New chat", size=15, weight=ft.FontWeight.W_500,
+                        ft.Text(c.title or "New chat", size=TS_BODY_LG, weight=ft.FontWeight.W_500,
                                 max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
                         *([sch_badge] if sch_badge is not None else []),
                         *([ft.Container(
                             content=ft.Row([
-                                ft.Icon(ft.Icons.FOLDER, size=10,
-                                        color=CYAN if dark else CYAN_DARK),
-                                ft.Text(folder_name, size=10,
-                                        color=CYAN if dark else CYAN_DARK),
-                            ], spacing=3),
-                            padding=ft.Padding.symmetric(horizontal=7, vertical=2),
-                            bgcolor=ft.Colors.with_opacity(0.10, CYAN if dark else CYAN_DARK),
-                            border_radius=10)] if folder_name else []),
-                    ], spacing=6),
+                                ft.Icon(ft.Icons.FOLDER, size=TS_LABEL_SM,
+                                        color=ft.Colors.SECONDARY),
+                                ft.Text(folder_name, size=TS_LABEL_SM,
+                                        color=ft.Colors.SECONDARY),
+                            ], spacing=4),
+                            padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                            bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
+                            border_radius=R_FULL)] if folder_name else []),
+                    ], spacing=8),
                     ft.Text(preview or "No messages yet", size=12,
                             color=ft.Colors.ON_SURFACE_VARIANT if preview
                             else ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT),
@@ -3300,7 +3318,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 ], spacing=2, tight=True)),
                 _menu(),
             ], spacing=4),
-            padding=ft.Padding.symmetric(vertical=6, horizontal=10),
+            padding=ft.Padding.symmetric(vertical=8, horizontal=12),
             bgcolor=(ft.Colors.with_opacity(0.14, ft.Colors.SECONDARY) if selected else
                      (ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW)),
             border=ft.Border.all(1.5, ft.Colors.SECONDARY) if selected else None,
@@ -3365,14 +3383,14 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             # NO expand=True — inside a ListView (unbounded height); expand
             # breaks Flutter layout (gray squares). Fixed height + padding.
             alignment=ft.Alignment.CENTER,
-            padding=ft.Padding.only(top=100),
+            padding=ft.Padding.only(top=96),
             content=ft.Column([
                 ft.Icon(ft.Icons.FOLDER_OPEN if folder_name else ft.Icons.HISTORY,
                         size=52, color=ft.Colors.OUTLINE),
-                ft.Text(empty_title, size=18, weight=ft.FontWeight.W_600),
-                ft.Text(empty_hint, size=13,
+                ft.Text(empty_title, size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
+                ft.Text(empty_hint, size=TS_BODY_MD,
                         color=ft.Colors.ON_SURFACE_VARIANT),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6, tight=True),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8, tight=True),
         )]
 
     # ------------------------------------------------ bulk-action bar (selection)
@@ -3388,11 +3406,11 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 icon=ft.Icons.FOLDER_OFF, content=ft.Text("Remove from folder"),
                 on_click=lambda e: _bulk_move("")))
         bulk_bar = ft.Container(
-            padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
             border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.with_opacity(0.12, ft.Colors.OUTLINE))),
             content=ft.Row([
-                ft.Text(f"{len(selection)} selected", size=13,
+                ft.Text(f"{len(selection)} selected", size=TS_BODY_MD,
                         weight=ft.FontWeight.W_600),
                 ft.Container(expand=True),
                 ft.TextButton(content=ft.Text("Cancel"), on_click=lambda e: _clear_selection()),
@@ -3402,11 +3420,11 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                     tooltip="Move to folder", items=move_items or None),
                 ft.TextButton(content=ft.Text("Delete", color=ft.Colors.ERROR),
                               on_click=lambda e: _bulk_delete()),
-            ], spacing=2),
+            ], spacing=4),
         )
 
     appbar = ft.AppBar(
-        title=ft.Text(APP_NAME, weight=ft.FontWeight.W_700, size=20),
+        title=ft.Text(APP_NAME, weight=ft.FontWeight.W_700, size=TS_TITLE_LG),
         bgcolor=ft.Colors.SURFACE,
         actions=[
             ft.IconButton(icon=ft.Icons.SEARCH, tooltip="Search chats",
@@ -3440,7 +3458,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             ),
             # folder filter chips (scroll if narrow)
             ft.Container(
-                padding=ft.Padding.symmetric(vertical=6, horizontal=12),
+                padding=ft.Padding.symmetric(vertical=8, horizontal=12),
                 content=chips_row,
             ),
             list_ctrl,
@@ -3482,10 +3500,10 @@ def build_search_page(app: "TakApp") -> ft.Control:
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
                     *([ft.Container(
                         content=ft.Text(f"{n_hits} match{'es' if n_hits != 1 else ''}",
-                                        size=10, color=CYAN if dark else CYAN_DARK),
+                                        size=TS_LABEL_SM, color=ft.Colors.SECONDARY),
                         padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                        bgcolor=ft.Colors.with_opacity(0.10, CYAN if dark else CYAN_DARK),
-                        border_radius=10)] if n_hits else []),
+                        bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
+                        border_radius=R_FULL)] if n_hits else []),
                 ], spacing=8),
                 *([ft.Text(snippet, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
                            max_lines=2, overflow=ft.TextOverflow.ELLIPSIS)]
@@ -3503,7 +3521,7 @@ def build_search_page(app: "TakApp") -> ft.Control:
         body = ft.ListView([_row(r) for r in results[:50]]
                            + [ft.Container(height=16)],
                             spacing=8, expand=True,
-                            padding=ft.Padding.symmetric(horizontal=16, vertical=10))
+                            padding=ft.Padding.symmetric(horizontal=16, vertical=12))
     else:
         body = ft.ListView([ft.Container(
             alignment=ft.Alignment.CENTER,
@@ -3511,16 +3529,16 @@ def build_search_page(app: "TakApp") -> ft.Control:
             content=ft.Column([
                 ft.Icon(ft.Icons.SEARCH_OFF, size=52, color=ft.Colors.OUTLINE),
                 ft.Text("No matches" if query else "Type something to search",
-                        size=17, weight=ft.FontWeight.W_600),
+                        size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
                 ft.Text("Searches chat titles and every message.",
-                        size=13, color=ft.Colors.ON_SURFACE_VARIANT),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6, tight=True),
+                        size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8, tight=True),
         )], expand=True)
 
     appbar = ft.AppBar(
         leading=ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back",
                                on_click=lambda e: app.back()),
-        title=ft.Text(f"Search: {query[:30]}", weight=ft.FontWeight.W_600, size=18,
+        title=ft.Text(f"Search: {query[:30]}", weight=ft.FontWeight.W_600, size=TS_TITLE_MD,
                       max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
         bgcolor=ft.Colors.SURFACE,
     )
@@ -3550,7 +3568,7 @@ def build_onboarding(app: "TakApp") -> ft.Control:
         autofocus=True, prefix_icon=ft.Icons.KEY,
         on_submit=lambda e: asyncio.ensure_future(_check()),
     )
-    status = ft.Text("", size=13)
+    status = ft.Text("", size=TS_BODY_MD)
     ring = ft.ProgressRing(width=22, height=22, visible=False)
 
     async def _check():
@@ -3585,22 +3603,22 @@ def build_onboarding(app: "TakApp") -> ft.Control:
             content=ft.Column([
                 ft.Container(height=24),
                 ft.Icon(ft.Icons.AUTO_AWESOME, size=64, color=accent),
-                ft.Text(APP_NAME, size=34, weight=ft.FontWeight.W_700),
+                ft.Text(APP_NAME, size=32, weight=ft.FontWeight.W_700),
                 ft.Text("Chat with the fastest AI models — on your phone, with your own Groq key.",
-                        size=15, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER),
-                ft.Container(height=18),
+                        size=TS_BODY_LG, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER),
+                ft.Container(height=16),
                 ft.Container(
                     content=ft.Column([
                         key_field,
                         ft.Row([
-                            ft.Text("No key yet?", size=13, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text("No key yet?", size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT),
                             ft.TextButton(content=ft.Text("Get one free at console.groq.com"),
                                           on_click=lambda e: asyncio.ensure_future(
                                               open_url(page, "https://console.groq.com/keys"))),
                         ], spacing=4, wrap=True,
-                           alignment=ft.MainAxisAlignment.CENTER, run_spacing=2),
+                           alignment=ft.MainAxisAlignment.CENTER, run_spacing=4),
                         status,
-                    ], spacing=10),
+                    ], spacing=12),
                     padding=ft.Padding.all(16),
                     bgcolor=ft.Colors.SURFACE_CONTAINER,
                     border_radius=R_CARD,
@@ -3629,7 +3647,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 
     def card(*controls) -> ft.Container:
         return ft.Container(
-            content=ft.Column(list(controls), spacing=10),
+            content=ft.Column(list(controls), spacing=12),
             padding=ft.Padding.all(16),
             bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
             border_radius=R_CARD,
@@ -3644,7 +3662,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     # ---- API key
     key_status = ft.Text(
         ("Key set — ends …" + prefs.api_key[-6:]) if prefs.api_key else "No key set",
-        size=13, color=ft.Colors.ON_SURFACE_VARIANT)
+        size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT)
     change_key = ft.OutlinedButton(
         content=ft.Text("Change API key"), icon=ft.Icons.KEY,
         style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
@@ -3708,7 +3726,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     )
 
     # ---- generation
-    temp_val = ft.Text(f"{prefs.temperature:.1f}", size=13, color=ft.Colors.ON_SURFACE_VARIANT)
+    temp_val = ft.Text(f"{prefs.temperature:.1f}", size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT)
     temp_slider = ft.Slider(min=0, max=2, divisions=20, value=prefs.temperature,
                             active_color=accent, label="{value}",
                             on_change=lambda e: _on_temp(e))
@@ -3879,7 +3897,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         app.store.save_prefs()
         app.rebuild_current_view()
 
-    speed_val = ft.Text(f"{prefs.tts_speed:.2f}×", size=13,
+    speed_val = ft.Text(f"{prefs.tts_speed:.2f}×", size=TS_BODY_MD,
                         color=ft.Colors.ON_SURFACE_VARIANT)
     speed_slider = ft.Slider(min=0.5, max=2, divisions=6, value=prefs.tts_speed,
                              active_color=accent, label="{value}",
@@ -3917,7 +3935,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             title=ft.Text("Import backup", weight=ft.FontWeight.W_600),
             content=ft.Text("Merge keeps your current chats and adds the backup's.\n"
                             "Overwrite deletes your current chats, folders and\n"
-                            "schedules first. Your API key is never touched.", size=13),
+                            "schedules first. Your API key is never touched.", size=TS_BODY_MD),
             actions=[
                 ft.TextButton(content=ft.Text("Cancel"),
                               on_click=lambda e: page.pop_dialog()),
@@ -3932,8 +3950,8 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 
     backup_card = card(
         ft.Row([
-            ft.Icon(ft.Icons.BACKUP, size=18, color=accent),
-            ft.Text("Backup & restore", size=13, weight=ft.FontWeight.W_700),
+            ft.Icon(ft.Icons.BACKUP, size=TS_TITLE_LG, color=accent),
+            ft.Text("Backup & restore", size=TS_BODY_MD, weight=ft.FontWeight.W_700),
             ft.Container(expand=True),
         ]),
         ft.Text("Export all chats, folders, schedules, templates and settings "
@@ -3960,7 +3978,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     # ---- Myket card (official Myket intents)
     def myket_row(icon, label, subtitle, intent_uri, web_url):
         return ft.ListTile(
-            leading=ft.Icon(icon, color=CYAN if dark else CYAN_DARK, size=20),
+            leading=ft.Icon(icon, color=ft.Colors.SECONDARY, size=20),
             title=ft.Text(label, size=14),
             subtitle=ft.Text(subtitle, size=11, color=ft.Colors.ON_SURFACE_VARIANT) if subtitle else None,
             on_click=lambda e: asyncio.ensure_future(myket_intent(page, intent_uri, web_url)),
@@ -3969,8 +3987,8 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     myket_card = ft.Container(
         content=ft.Column([
             ft.Row([
-                ft.Icon(ft.Icons.STOREFRONT, size=18, color=CYAN if dark else CYAN_DARK),
-                ft.Text("Myket", size=13, weight=ft.FontWeight.W_700),
+                ft.Icon(ft.Icons.STOREFRONT, size=TS_TITLE_LG, color=ft.Colors.SECONDARY),
+                ft.Text("Myket", size=TS_BODY_MD, weight=ft.FontWeight.W_700),
                 ft.Container(expand=True),
                 ft.Text("official store", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
             ]),
@@ -3991,14 +4009,14 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 
     about_card = card(
         ft.Row([
-            ft.Icon(ft.Icons.INFO_OUTLINE, size=18, color=accent),
-            ft.Text("About", size=13, weight=ft.FontWeight.W_700),
+            ft.Icon(ft.Icons.INFO_OUTLINE, size=TS_TITLE_LG, color=accent),
+            ft.Text("About", size=TS_BODY_MD, weight=ft.FontWeight.W_700),
             ft.Container(expand=True),
             ft.Text(f"v{APP_VERSION}", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
         ]),
         ft.Text("TakGroq chats with Groq's ultra-fast AI models from your phone. "
                 "Your API key and chats stay on this device; messages go directly "
-                "to api.groq.com and nowhere else.", size=13,
+                "to api.groq.com and nowhere else.", size=TS_BODY_MD,
                 color=ft.Colors.ON_SURFACE_VARIANT),
         ft.Row([
             ft.TextButton(content=ft.Text("Groq console"),
@@ -4009,7 +4027,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             ft.TextButton(content=ft.Text("Check for updates"),
                           on_click=lambda e: asyncio.ensure_future(
                               myket_intent(page, MYKET_CHECK_UPDATE, MYKET_WEB_APP))),
-        ], spacing=0, wrap=True, run_spacing=2),
+        ], spacing=0, wrap=True, run_spacing=4),
     )
 
     # ---- usage & limits (approximate; refreshed after every reply)
@@ -4048,7 +4066,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             ft.ProgressBar(value=pct, height=6, color=color,
                            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.OUTLINE)),
             ft.Text(f"resets in {_fmt_reset(reset)}" if reset else "—",
-                    size=10, color=ft.Colors.ON_SURFACE_VARIANT),
+                    size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
         ], spacing=4)
 
     def _usage_card() -> ft.Container:
@@ -4073,10 +4091,10 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 
         kids: list = [
             ft.Row([
-                ft.Icon(ft.Icons.SPEED, size=18, color=accent),
-                ft.Text(f"Current model: {cur}", size=13, weight=ft.FontWeight.W_700),
+                ft.Icon(ft.Icons.SPEED, size=TS_TITLE_LG, color=accent),
+                ft.Text(f"Current model: {cur}", size=TS_BODY_MD, weight=ft.FontWeight.W_700),
                 ft.Container(expand=True),
-                ft.Text("approximate", size=10, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Text("approximate", size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
             ]),
             ft.Text("Counts replies sent from this device. Groq's rolling rate-limit "
                     "windows come from each reply's headers and depend on your plan.",
@@ -4154,7 +4172,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                 section("Usage & limits", usage_card),
                 section("About", about_card),
                 ft.Container(height=24),
-            ], spacing=10, padding=ft.Padding.symmetric(vertical=14, horizontal=16), expand=True),
+            ], spacing=12, padding=ft.Padding.symmetric(vertical=16, horizontal=16), expand=True),
         ], spacing=0, expand=True),
     )
 
@@ -4261,19 +4279,19 @@ class TakApp:
 
         msg_field = ft.TextField(
             label="Message", value=(edit.message if is_edit else preset_text),
-            multiline=True, min_lines=1, max_lines=2, border_radius=10,
+            multiline=True, min_lines=1, max_lines=2, border_radius=R_FIELD,
             hint_text="What should be sent automatically?")
 
         date_btn = ft.OutlinedButton(
             content=ft.Row([ft.Icon(ft.Icons.CALENDAR_MONTH, size=16),
-                            ft.Text(picked_date[0].strftime("%a %d %b %Y"), size=13)],
-                           spacing=6),
+                            ft.Text(picked_date[0].strftime("%a %d %b %Y"), size=TS_BODY_MD)],
+                           spacing=8),
             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
             on_click=lambda e: _pick_date())
         time_btn = ft.OutlinedButton(
             content=ft.Row([ft.Icon(ft.Icons.SCHEDULE, size=16),
-                            ft.Text(picked_time[0].strftime("%H:%M"), size=13)],
-                           spacing=6),
+                            ft.Text(picked_time[0].strftime("%H:%M"), size=TS_BODY_MD)],
+                           spacing=8),
             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
             on_click=lambda e: _pick_time())
 
@@ -4324,20 +4342,21 @@ class TakApp:
 
         interval_field = ft.TextField(
             label="Every N days", value=str(edit.interval if is_edit else 1),
-            border_radius=10, keyboard_type=ft.KeyboardType.NUMBER)
+            border_radius=R_FIELD, keyboard_type=ft.KeyboardType.NUMBER)
 
         # weekday chips (weekly): Mon..Sun; -1 = anchor's own day
         def _wd_chip(i: int) -> ft.Container:
             sel = (weekday == i)
             label = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i]
             return ft.Container(
-                content=ft.Text(label, size=11,
+                height=40, alignment=ft.Alignment.CENTER,
+                content=ft.Text(label, size=TS_LABEL_SM,
                                  weight=ft.FontWeight.W_600 if sel else ft.FontWeight.W_400,
                                  color=ft.Colors.ON_PRIMARY if sel
                                  else ft.Colors.ON_SURFACE_VARIANT),
-                padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
                 bgcolor=accent if sel else ft.Colors.with_opacity(0.06, ft.Colors.OUTLINE),
-                border_radius=14, ink=True,
+                border_radius=R_FULL, ink=True,
                 on_click=lambda e: _pick_weekday(i),
             )
 
@@ -4357,14 +4376,14 @@ class TakApp:
                 row.controls = [_wd_chip(i) for i in range(7)]
 
         chat_dd = ft.Dropdown(
-            label="Chat", value=(edit.chat_id if is_edit else chat.id), border_radius=10,
+            label="Chat", value=(edit.chat_id if is_edit else chat.id), border_radius=R_FIELD,
             options=[ft.dropdown.Option(key=c.id, text=c.title[:40])
                      for c in all_chats[:30]])
 
         info = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
 
         date_time_row = ft.Row([date_btn, time_btn], spacing=8)
-        wd_container = ft.Row([], spacing=6)
+        wd_container = ft.Row([], spacing=8)
         wd_row_ref[0] = wd_container
 
         def _parse_at() -> Optional[float]:
@@ -4465,7 +4484,7 @@ class TakApp:
                 date_time_row,
                 wd_container,
                 interval_field, info,
-            ], spacing=10, tight=True, scroll=ft.ScrollMode.AUTO),
+            ], spacing=12, tight=True, scroll=ft.ScrollMode.AUTO),
             actions=[
                 ft.TextButton(content=ft.Text("Cancel"), on_click=lambda e: _close()),
                 ft.FilledButton(content=ft.Text("Save" if is_edit else "Schedule"),
@@ -4718,16 +4737,16 @@ class TakApp:
             queue_banner = ft.Container(
                 visible=bool(nq),
                 padding=ft.Padding.symmetric(vertical=4, horizontal=12),
-                bgcolor=ft.Colors.with_opacity(0.10, CYAN if self.dark else CYAN_DARK),
+                bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
                 content=ft.Row([
                     ft.Icon(ft.Icons.HOURGLASS_TOP, size=14,
-                            color=CYAN if self.dark else CYAN_DARK),
+                            color=ft.Colors.SECONDARY),
                     ft.Text(f"{nq} message{'s' if nq != 1 else ''} queued — sent when the current reply ends",
                             size=12, color=ft.Colors.ON_SURFACE_VARIANT, expand=True),
                     ft.TextButton(content=ft.Text("Clear", size=12),
                                   tooltip="Remove queued messages",
                                   on_click=lambda e: cs._clear_queue()),
-                ], spacing=6),
+                ], spacing=8),
             )
             # v1.3: schedules strip — active schedules targeting this chat
             chat_schedules = [s for s in self.store.load_schedules()
@@ -4742,23 +4761,23 @@ class TakApp:
                 chips = []
                 for s in chat_schedules[:3]:
                     chips.append(ft.Container(
-                        content=ft.Text(_sched_label(s), size=10,
-                                        color=CYAN if self.dark else CYAN_DARK,
+                        content=ft.Text(_sched_label(s), size=TS_LABEL_SM,
+                                        color=ft.Colors.SECONDARY,
                                         max_lines=1),
-                        padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-                        bgcolor=ft.Colors.with_opacity(0.10, CYAN if self.dark else CYAN_DARK),
-                        border_radius=10,
+                        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                        bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
+                        border_radius=R_FULL,
                     ))
                 if len(chat_schedules) > 3:
                     chips.append(ft.Text(f"+{len(chat_schedules) - 3} more",
-                                         size=10, color=ft.Colors.ON_SURFACE_VARIANT))
+                                         size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT))
                 sched_strip = ft.Container(
                     padding=ft.Padding.symmetric(vertical=4, horizontal=12),
                     bgcolor=ft.Colors.with_opacity(0.06, ft.Colors.OUTLINE),
                     content=ft.Row(
                         [ft.Icon(ft.Icons.SCHEDULE_SEND, size=14,
-                                 color=CYAN if self.dark else CYAN_DARK)] + chips,
-                        spacing=6, scroll=ft.ScrollMode.AUTO),
+                                 color=ft.Colors.SECONDARY)] + chips,
+                        spacing=8, scroll=ft.ScrollMode.AUTO),
                 )
             # v1.3: find-in-chat bar (visible while a find query is active)
             find_bar = None
@@ -4785,7 +4804,7 @@ class TakApp:
                         ft.IconButton(icon=ft.Icons.CLOSE, icon_size=16,
                                       tooltip="Close find",
                                       on_click=lambda e: cs.close_find()),
-                    ], spacing=2),
+                    ], spacing=4),
                 )
             self.page.add(ft.SafeArea(
                 expand=True,
@@ -4800,7 +4819,7 @@ class TakApp:
                     queue_banner,
                     cs.msgs_view,
                     ft.Container(
-                        padding=ft.Padding.symmetric(vertical=6, horizontal=10),
+                        padding=ft.Padding.symmetric(vertical=8, horizontal=12),
                         bgcolor=ft.Colors.SURFACE_CONTAINER_LOW if self.dark else ft.Colors.SURFACE_CONTAINER,
                         border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE))),
                         content=ft.Row(
@@ -4925,7 +4944,7 @@ class TakApp:
             leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
                                   on_click=lambda e: self.back()),
             title=ft.Column([
-                ft.Text(chat.title or "New chat", size=17, weight=ft.FontWeight.W_600,
+                ft.Text(chat.title or "New chat", size=TS_TITLE_MD, weight=ft.FontWeight.W_600,
                         max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 ft.Text(cs.chat.model or cs.prefs.model, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
             ], spacing=0, tight=True),
