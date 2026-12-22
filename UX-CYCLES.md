@@ -92,3 +92,38 @@ validation already existed.
 All prompt/key fields already autofocus; verified across dialogs.
 
 **Check (batch):** 48/48 tests, 12/12 smoke after every cycle above.
+
+### UX17 — Undo snackbars (done, via UX9/11)
+toast_action() helper: MD3 snackbar with an Undo action; wired to chat delete
+(single + swipe), bulk delete, template delete.
+### UX18 — Search fallback (done)
+No-matches state gains a "Clear search" CTA back to the chat list.
+### UX19 — Offline errors (done)
+Model refresh failures now offer a "Retry" action instead of a dead error.
+### UX20 — Button loading states (done)
+Onboarding's Start button disables and says "Checking…" while the key is
+verified; model sync states came in v1.4.
+### UX21 — Timestamp details (done)
+Tap any bubble's time chip: HH:MM ↔ full "Mon 22 Dec 2025 15:04".
+### UX22 — Keyboard shortcuts (done)
+Esc closes dialogs/sheets; Ctrl+F opens find-in-chat (web/desktop).
+### UX23 — Focus management (done)
+Composer regains focus after inserting a template (keep typing).
+### UX24 — Haptics (done)
+Shared HapticFeedback service; light impact on send, reply-complete, queue
+removal, and undoable deletes; silent on web/desktop.
+### UX25 — First-run hint card (done)
+One dismissible tip card atop the chat list (long-press/swipe/⋮), tracked by
+prefs.hint_seen.
+### UX26 — Search performance (done)
+Debounce (UX8) + skip-render when query/view unchanged.
+### UX27 — Draft edge cases (done)
+tests/test_v150_ux.py: draft round-trip, indicator on tiles, remove_queued.
+### UX28 — Message details (done, via UX21)
+### UX29 — Settings copy (done)
+Temperature helper ("0 = precise · 0.7 = balanced · 2.0 = creative").
+### UX30 — Regression (done)
+12 new UX tests (60 total), 12/12 smoke, E2E at 412×915 dark: draft tile
+renders "Draft Draft: Unsent follow-up…", 92.6% correct-theme pixels.
+
+**Suite:** 60/60 tests · 12/12 smoke checks · E2E verified.

@@ -1,5 +1,30 @@
 # TakGroq — Changelog
 
+## v1.5.0 — UX & details pass (30 improvement cycles)
+
+Interaction polish driven by UX research (NN/g undo-over-confirm, live search,
+smart defaults), logged cycle-by-cycle in UX-CYCLES.md.
+
+- **Messaging**: drafts show on chat tiles ("Draft: …"); empty replies say
+  "Thinking…" with a spinner; failed messages get an inline Retry chip;
+  the jump pill badges "+N" new messages while you're scrolled up; queued
+  messages are individually dismissable (tap the "queued ✕" chip).
+- **Deletion is undoable**: single-chat delete (menu AND swipe) and bulk
+  delete offer Undo snackbars instead of confirm dialogs; template delete too.
+- **Search**: results update as you type (300ms debounce), Enter still runs
+  instantly, clearing returns to the list, "No matches" offers Clear search.
+- **Clarity**: model switching states its scope ("Model for this chat: …"
+  vs "Default model: …"); schedule dialog shows the timezone and the real
+  next occurrence for weekly picks; new schedules default to the next 9 AM.
+- **Forms**: Settings' key field validates live while typing; onboarding
+  collapses pasted whitespace and disables Start while checking.
+- **Ergonomics**: Esc closes dialogs, Ctrl+F opens find-in-chat; the composer
+  regains focus after inserting a template; light haptics on key actions
+  (Android); a one-time dismissible tip card on the chats list.
+- **Details**: tap a timestamp for the full date; temperature setting
+  explains what the number means.
+
+## v1.4.0 — UI refresh (30 improvement cycles)
 ## v1.4.0 — UI refresh (30 improvement cycles)
 
 A dedicated design pass over every screen, driven by Material 3 and WCAG

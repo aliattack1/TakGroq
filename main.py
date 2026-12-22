@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -336,6 +336,7 @@ class Prefs:
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     theme_mode: str = "dark"         # dark | light | system
     onboarded: bool = False
+    hint_seen: bool = False           # v1.5: first-run tip card dismissed
     nickname: str = ""
     about: dict = field(default_factory=lambda: dict(DEFAULT_ABOUT))
     style: dict = field(default_factory=lambda: dict(DEFAULT_STYLE))
@@ -1602,6 +1603,29 @@ def _current_page() -> "ft.Page":
 
 _PAGE_REF: list = [None]   # set by TakApp.__init__ (module-level singleton)
 
+def haptic(page: ft.Page, level: str = "light") -> None:
+    """Subtle tactile confirmation on key actions (Android). One shared
+    HapticFeedback service per page; failures are silent (web/desktop)."""
+    hb = getattr(page, "_tak_haptics", None)
+    if hb is None:
+        try:
+            hb = ft.HapticFeedback()
+            page.services.append(hb)
+            page.update()
+            page._tak_haptics = hb
+        except Exception:  # noqa: BLE001
+            return
+    try:
+        if level == "medium":
+            asyncio.ensure_future(hb.medium_impact())
+        elif level == "heavy":
+            asyncio.ensure_future(hb.heavy_impact())
+        else:
+            asyncio.ensure_future(hb.light_impact())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def toast_action(page: ft.Page, msg: str, action_label: str,
                  on_action) -> None:
     """Snackbar with one action button — the Undo pattern (NN/g: undo
@@ -2197,10 +2221,23 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     # extra lines instead. `_fmt_ts(...) or _SKIP` keeps falsy values out of
     # the controls list (a bare "" in a Row is a latent layout error).
     _SKIP = ft.Container()
+
+    def _toggle_ts(e) -> None:
+        """Tap the time chip: HH:MM ↔ full date (no menu needed)."""
+        t = e.control.content
+        short = _fmt_ts(msg.ts)
+        t.value = (short if t.value != short
+                   else time.strftime("%a %d %b %Y %H:%M", time.localtime(msg.ts or 0)))
+        try:
+            e.control.update()
+        except Exception:  # noqa: BLE001
+            pass
+
     meta_row = ft.Row(
         controls=[_fmt_ts(msg.ts) and ft.Container(
             content=ft.Text(_fmt_ts(msg.ts), size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+            ink=True, tooltip="Tap for full time", on_click=_toggle_ts,
         ) or _SKIP] + chips + ([speak_btn] if speak_btn is not None else []) + [actions_menu],
         spacing=8, run_spacing=4, wrap=True,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -2599,6 +2636,7 @@ class ChatScreen:
             self.composer.value = (cur + ("\n" if cur else "") + add).strip()
             self._sync_send_state()
             self._save_draft()
+            self.composer.focus()   # keep typing without re-tapping
             page.pop_dialog() if False else None
             try:
                 page.close_dialog()
@@ -2764,6 +2802,7 @@ class ChatScreen:
         if self.streaming:
             q_msg = Msg(role="user", content=text, queued=True)
             self.chat.messages.append(q_msg)
+            haptic(self.page, "light")
             if not self.chat.title:
                 self.chat.title = text[:48]
             self.store.save_chat(self.chat)
@@ -2930,6 +2969,8 @@ class ChatScreen:
                                    if busy else "Message TakGroq…")
         self.send_btn.visible = not busy
         self.stop_btn.visible = busy
+        if not busy:
+            haptic(self.page, "light")   # reply landed
 
     def stop(self) -> None:
         if self.stop_event:
@@ -3005,6 +3046,7 @@ class ChatScreen:
         """Drop one queued message (the ✕ on its chip)."""
         if msg in self.chat.messages:
             self.chat.messages.remove(msg)
+            haptic(self.page, "light")
             self.store.save_chat(self.chat)
             self.rebuild()
             self.app.rebuild_current_view()   # refresh the queue banner count
@@ -3701,15 +3743,19 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             _tile_del(c)
 
         def _tile_del(cc: "Chat"):
-            confirm_dialog(page, "Delete chat?",
-                           f"\"{cc.title or 'New chat'}\" and its whole history will be deleted.",
-                           on_yes=lambda: _do_del_swipe(cc))
+            # instant + undoable (NN/g: undo beats confirm — same as the menu)
+            _do_del_swipe(cc)
 
         def _do_del_swipe(cc: "Chat"):
             app.store.delete_chat(cc.id)
             selection.discard(cc.id)
-            toast(page, f"Deleted — {cc.title or 'New chat'}")
             app.rebuild_current_view()
+
+            def _undo():
+                app.store.save_chat(cc)
+                app.rebuild_current_view()
+
+            toast_action(page, f"Deleted \"{cc.title or 'New chat'}\"", "Undo", _undo)
 
         return ft.Dismissible(
             content=tile,
@@ -3729,9 +3775,37 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         )
 
     chats = app.store.list_chats(cur_folder)
+    # ------------------------------------------------ first-run tip card
+    def _tip_card() -> Optional[ft.Control]:
+        if getattr(app.prefs, "hint_seen", False) or selection or app.current_folder:
+            return None
+
+        def _dismiss(_e=None):
+            app.prefs.hint_seen = True
+            app.store.save_prefs()
+            app.rebuild_current_view()
+
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=12, vertical=4),
+            content=ft.Row([
+                ft.Icon(ft.Icons.LIGHTBULB_OUTLINE, size=16,
+                        color=ft.Colors.SECONDARY),
+                ft.Text("Long-press a chat to select · swipe to pin · "
+                        "⋮ for actions",
+                        size=TS_BODY_SM, color=ft.Colors.ON_SURFACE_VARIANT,
+                        expand=True),
+                ft.IconButton(icon=ft.Icons.CLOSE, icon_size=14,
+                              tooltip="Got it", on_click=_dismiss),
+            ], spacing=8),
+        )
+
     list_ctrl = ft.ListView(spacing=8, padding=ft.Padding.symmetric(vertical=12, horizontal=16), expand=True)
     if chats:
-        list_ctrl.controls = [_tile(c) for c in chats]
+        _tiles = [_tile(c) for c in chats]
+        _tip = _tip_card()
+        if _tip is not None:
+            _tiles.insert(0, _tip)
+        list_ctrl.controls = _tiles
     else:
         folder_name = app.store.chat_folder_name(cur_folder)
         empty_title = f"\"{folder_name}\" is empty" if folder_name else "No chats yet"
@@ -3877,7 +3951,10 @@ def build_search_page(app: "TakApp") -> ft.Control:
         body = ft.ListView([_empty_state(
             ft.Icons.SEARCH_OFF,
             "No matches" if query else "Type something to search",
-            "Searches chat titles and every message.", dark=dark)],
+            "Searches chat titles and every message.", dark=dark,
+            cta="Clear search" if query else "",
+            on_cta=lambda: (setattr(app, "search_query", ""),
+                            setattr(app, "view", "chats"), app._render()))],
             expand=True)
 
     appbar = ft.AppBar(
@@ -3926,6 +4003,8 @@ def build_onboarding(app: "TakApp") -> ft.Control:
             page.update()
             return
         ring.visible = True
+        start_btn.disabled = True      # one check at a time
+        start_btn.content = ft.Text("Checking…", weight=ft.FontWeight.W_600)
         status.color = ft.Colors.ON_SURFACE_VARIANT
         status.value = "Checking the key with Groq…"
         page.update()
@@ -3938,10 +4017,17 @@ def build_onboarding(app: "TakApp") -> ft.Control:
             await app.enter_app()
         except GroqError as ex:
             ring.visible = False
+            start_btn.disabled = False
+            start_btn.content = ft.Text("Start chatting", weight=ft.FontWeight.W_600)
             status.value = ex.message
             page.update()
 
     accent = ACCENT if dark else ACCENT_DARK
+    start_btn = ft.FilledButton(
+        content=ft.Text("Start chatting", weight=ft.FontWeight.W_600),
+        icon=ft.Icons.ROCKET_LAUNCH, expand=True,
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+        on_click=lambda e: asyncio.ensure_future(_check()))
     _benefit = lambda icon, text: ft.Row([   # noqa: E731  (local helper)
         ft.Icon(icon, size=16, color=ft.Colors.SECONDARY),
         ft.Text(text, size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT),
@@ -3984,12 +4070,7 @@ def build_onboarding(app: "TakApp") -> ft.Control:
                     border_radius=R_CARD,
                 ),
                 ft.Container(height=8),
-                ft.Row([ring,
-                        ft.FilledButton(
-                            content=ft.Text("Start chatting", weight=ft.FontWeight.W_600),
-                            icon=ft.Icons.ROCKET_LAUNCH, expand=True,
-                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
-                            on_click=lambda e: asyncio.ensure_future(_check()))],
+                ft.Row([ring, start_btn],
                        alignment=ft.MainAxisAlignment.CENTER, spacing=12),
                 ft.Text("Your key is stored only on this phone and sent directly to api.groq.com.",
                         size=11, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER),
@@ -4069,6 +4150,10 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     temp_slider = ft.Slider(min=0, max=2, divisions=20, value=prefs.temperature,
                             active_color=accent, label="{value}",
                             on_change=lambda e: _on_temp(e))
+    # UX29: say what the number MEANS — a raw 0.0–2.0 asks users to guess
+    temp_help = ft.Text("0 = precise and repeatable · 0.7 = balanced · "
+                        "2.0 = creative (more mistakes)",
+                        size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT)
 
     def _on_temp(e):
         prefs.temperature = round(float(e.control.value), 2)
@@ -4483,7 +4568,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                                    model_row)),
                 section(ft.Icons.TUNE, "Generation", card(
                     ft.Row([ft.Text("Temperature", size=14), ft.Container(expand=True), temp_val]),
-                    temp_slider, max_tok)),
+                    temp_slider, temp_help, max_tok)),
                 section(ft.Icons.ARTICLE_OUTLINED, "System prompt", card(sys_field, ft.Row([reset_sys]))),
                 section(ft.Icons.PALETTE_OUTLINED, "Theme", card(theme_seg)),
                 section(ft.Icons.FORMAT_SIZE, "Chat", chat_display_card),
@@ -4966,7 +5051,10 @@ class TakApp:
                 toast(self.page, f"{len(models)} models available")
         except GroqError as ex:
             if not silent:
-                toast(self.page, ex.message, error=True)
+                def _retry():
+                    asyncio.ensure_future(self.refresh_models())
+                toast_action(self.page, ex.message + " — tap Retry when you're "
+                              "back online", "Retry", _retry)
         finally:
             self._models_loading = False
             try:
@@ -5552,12 +5640,18 @@ class TakApp:
 
 # ============================================================ main
 async def app_main(page: ft.Page):
-    # UX7: Escape closes the topmost dialog/sheet (web/desktop keyboard)
+    # UX7/UX22: Escape closes the topmost dialog/sheet; Ctrl+F opens
+    # find-in-chat (web/desktop keyboard conveniences)
     def _on_key(e) -> None:
         try:
-            if getattr(e, "key", "") == "Escape":
+            key = getattr(e, "key", "")
+            app = getattr(page, "_tak_app", None)
+            if key == "Escape":
                 page.pop_dialog()
                 page.update()
+            elif key in ("F", "f") and getattr(e, "ctrl_key", False) and app:
+                if app.view == "chat" and app.chat_screen is not None:
+                    app.chat_screen.open_find()
         except Exception:  # noqa: BLE001
             pass
     try:
@@ -5565,6 +5659,7 @@ async def app_main(page: ft.Page):
     except Exception:  # noqa: BLE001
         pass
     app = TakApp(page)
+    page._tak_app = app
     page.on_close = lambda e: None
     if app.prefs.onboarded and app.prefs.api_key:
         app.view = "chats"
