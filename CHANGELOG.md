@@ -1,5 +1,43 @@
 # TakGroq — Changelog
 
+## v1.6.0 — Tools & plugins: the agent upgrade
+
+### Never stop mid-answer (finish engine)
+- Replies cut off by `max_tokens` now **continue automatically** — the model
+  picks up mid-sentence (up to 4 rounds) into the same bubble.
+- **Rate limits wait themselves out**: on HTTP 429 the app shows a live
+  countdown ("the reply resumes in 12s…"), waits for the reset window, and
+  resumes — the streamed text so far is kept (up to 3 waits per reply).
+- Connection hiccups retry with backoff instead of failing the reply.
+
+### Plugin framework
+- Structured tool system: `Tool` / `ToolParam` / `ToolResult` / `Plugin` /
+  `PluginManager` with an OpenAI function-calling manifest, argument
+  validation, worker-thread execution, and a permission gate for dangerous
+  tools (Deny / Allow once / Always in this chat).
+- Plugin settings in **Settings → Plugins**: per-plugin switches, masked
+  credential fields, and a Test connection button.
+- User plugins: drop a `.py` file exposing `PLUGIN` into `<storage>/plugins/`.
+  Framework classes are pre-injected — see PLUGINS.md.
+
+### Built-in plugins
+- **Workspace files**: every chat gets a private on-device folder;
+  read/write/list/delete with sandboxed paths (no `..`, no absolute paths,
+  1 MB / 32 KB caps). Slash commands: `/ls /read /write /rm /tools /help`,
+  plus a 📂 Files sheet in each chat.
+- **Web fetch**: the model can read public pages/APIs (tags stripped, capped).
+- **GitHub**: whoami, list repos, read files, **commit/push files**,
+  issues (list/create), create repo — via your PAT.
+- **Gmail**: send mail through your account (address + App Password).
+- **Device & app control**: open URL, clipboard, in-app banner, vibrate,
+  switch theme, start a new chat.
+
+### Tool cards
+- Replies that used tools show compact cards ("`workspace__write_file →
+  Successfully wrote "hello.txt"`") right on the bubble; the full history
+  (calls + results) is re-sent to the model on later turns.
+
+## v1.5.0 — UX & details pass (30 improvement cycles)
 ## v1.5.0 — UX & details pass (30 improvement cycles)
 
 Interaction polish driven by UX research (NN/g undo-over-confirm, live search,

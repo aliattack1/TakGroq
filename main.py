@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -1693,8 +1693,7 @@ async def groq_stream_chat(
                     if tc.get("id"):
                         slot["id"] = tc["id"]
                     if fn.get("name"):
-                        slot["name"] = slot["name"] + fn["name"] if fn["name"].startswith(
-                            slot["name"]) and slot["name"] else fn["name"]
+                        slot["name"] = str(fn["name"])   # set, never accumulate
                     if fn.get("arguments"):
                         slot["arguments"] += fn["arguments"]
                 # ---- finish reason
@@ -2604,6 +2603,11 @@ class PluginManager:
             try:
                 sp = _ilu.spec_from_file_location(f"tak_plugin_{f.stem}", f)
                 mod = _ilu.module_from_spec(sp)
+                # the framework API is pre-injected: plugins just subclass,
+                # no imports needed
+                for _api in ("Plugin", "Tool", "ToolResult", "ToolParam",
+                             "SecretSpec", "ft"):
+                    setattr(mod, _api, globals()[_api])
                 sp.loader.exec_module(mod)
                 plug = getattr(mod, "PLUGIN", None)
                 if isinstance(plug, Plugin) and plug.id:
@@ -3623,7 +3627,9 @@ class ChatScreen:
     def _sync_jump_badge(self) -> None:
         """Reflect the unread count on the jump pill (0 → no badge)."""
         n = getattr(self, "_new_while_away", 0)
-        badge = (ft.Badge(text=f"+{n}", bgcolor=ACCENT if self.dark else ACCENT_DARK)
+        badge = (ft.Badge(label=ft.Text(f"+{n}", size=9,
+                                        color=ft.Colors.ON_SECONDARY),
+                          bgcolor=ACCENT if self.dark else ACCENT_DARK)
                  if n > 0 else None)
         if self.jump_btn.badge != badge:
             self.jump_btn.badge = badge
@@ -3942,6 +3948,9 @@ class ChatScreen:
 
         # v1.6: slash commands run instantly (local tools, no model)
         if text.startswith("/"):
+            self.composer.value = ""
+            self._save_draft()            # draft consumed
+            self._sync_send_state()
             await self._run_command(text)
             return
 
