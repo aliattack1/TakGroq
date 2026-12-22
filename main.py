@@ -1526,7 +1526,12 @@ def build_api_messages(prefs: Prefs, chat_system_prompt: str,
     out: list[dict] = []
     if blocks:
         out.append({"role": "system", "content": "\n\n".join(blocks)})
-    out.extend(history[-MAX_HISTORY:])
+    sliced = history[-MAX_HISTORY:]
+    # tool results must follow their assistant tool_calls message — never
+    # let the slice orphan them at the front
+    while sliced and sliced[0].get("role") == "tool":
+        sliced.pop(0)
+    out.extend(sliced)
     return out
 
 
@@ -1845,6 +1850,12 @@ WS_FILE_CAP = 1_000_000        # 1 MB max per workspace file
 WS_READ_CAP = 32_000           # 32 KB returned to the model per read
 WEB_TEXT_CAP = 4_000           # chars of a fetched page given to the model
 MAX_TOOL_HOPS = 6              # tool-calling rounds per reply
+TOOLS_SYSTEM_NOTE = (
+    "You can call tools (workspace files, web, GitHub, Gmail, device "
+    "actions). Call a tool whenever it serves the user's request, then keep "
+    "going from the results. Tool arguments must be complete and literal — "
+    "never ask the user to run a tool you can run yourself. Keep file "
+    "contents under 8000 characters per write.")
 
 
 @dataclass(frozen=True)
@@ -1882,6 +1893,14 @@ class ToolResult:
         """One compact line for tool cards."""
         line = " ".join(self.output.split())
         return line[:96] + ("…" if len(line) > 96 else "")
+
+
+def _tools_unsupported(err_msg: str) -> bool:
+    """Heuristic: did the API reject the tools parameter itself?"""
+    m = str(err_msg or "").lower()
+    return ("tool" in m or "function" in m) and (
+        "not support" in m or "unsupported" in m or "does not exist" in m
+        or "invalid type" in m or "invalid_request" in m)
 
 
 class ToolContext:
@@ -3161,6 +3180,34 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     is_user = msg.role == "user"
     err_color = ft.Colors.ERROR_CONTAINER if msg.error else None
 
+
+    def _tool_cards(m: "Msg") -> ft.Control:
+        """Compact rows for every tool call this turn made."""
+        rows = []
+        for tc in (m.tool_calls or []):
+            ok = bool(tc.get("ok"))
+            rows.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.BUILD_CIRCLE_ROUNDED, size=13,
+                            color=(ft.Colors.SECONDARY if ok
+                                   else ft.Colors.ERROR)),
+                    ft.Text(str(tc.get("name") or "?"), size=TS_LABEL_SM,
+                            weight=ft.FontWeight.W_600),
+                    ft.Container(width=1, height=12,
+                                 bgcolor=ft.Colors.OUTLINE_VARIANT),
+                    ft.Text(("→ " if ok else "✗ ") + str(tc.get("output") or ""),
+                            size=TS_LABEL_SM, expand=True, max_lines=2,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                ], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                bgcolor=ft.Colors.with_opacity(
+                    0.08 if ok else 0.14,
+                    ft.Colors.SECONDARY if ok else ft.Colors.ERROR),
+                border_radius=R_XS,
+            ))
+        return ft.Column(rows, spacing=4, tight=True)
+
     # ---- in-place edit mode (ChatGPT-style: the editor replaces the bubble)
     if editing:
         edit_field = ft.TextField(
@@ -3353,6 +3400,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
                 ft.Text(msg.status, size=TS_LABEL_SM, italic=True,
                         color=ft.Colors.ON_SURFACE_VARIANT),
             ], spacing=8, tight=True)] if msg.status else []) +
+            ([_tool_cards(msg)] if msg.tool_calls else []) +
             [body, meta_row], spacing=8),
         padding=ft.Padding.all(12),
         bgcolor=(err_color or (ft.Colors.with_opacity(0.14, ACCENT) if is_user
@@ -3463,6 +3511,8 @@ class ChatScreen:
         )
         # messages that arrived while the user was scrolled up
         self._new_while_away = 0
+        # v1.6 tools the user marked "Always allow" in this chat session
+        self._session_allowed: set = set()
         # jump-to-latest button: sits at the left of the composer row;
         # hidden while we're already at the bottom
         self.jump_btn = ft.IconButton(
@@ -3890,6 +3940,11 @@ class ChatScreen:
             await self.app.show_key_dialog()
             return
 
+        # v1.6: slash commands run instantly (local tools, no model)
+        if text.startswith("/"):
+            await self._run_command(text)
+            return
+
         # ---- queue while a reply is streaming: the message persists to disk
         # immediately (queued=True), gets sent when the current stream ends,
         # and survives an app close/reopen.
@@ -3984,10 +4039,30 @@ class ChatScreen:
         prefs = self.prefs
         # queued (not yet dispatched) user messages stay OUT of the API
         # history; they'll join it when their turn comes
-        history = [{"role": m.role, "content": m.content}
-                   for m in self.chat.messages
-                   if m is not ai_msg and not m.error and not m.queued
-                   and not m.local]
+        history = []
+        for m in self.chat.messages:
+            if m is ai_msg or m.error or m.queued or m.local:
+                continue
+            if m.role == "assistant" and m.tool_calls:
+                # one API assistant entry with tool_calls + one tool result
+                # entry per call — Groq requires them paired
+                history.append({
+                    "role": "assistant", "content": m.content or "",
+                    "tool_calls": [
+                        {"id": tc.get("call_id") or f"call_{i}",
+                         "type": "function",
+                         "function": {"name": str(tc.get("name") or ""),
+                                      "arguments": json.dumps(
+                                          tc.get("args") or {},
+                                          ensure_ascii=False)}}
+                        for i, tc in enumerate(m.tool_calls)]})
+                for i, tc in enumerate(m.tool_calls):
+                    history.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("call_id") or f"call_{i}",
+                        "content": str(tc.get("output") or "")[:WS_READ_CAP]})
+            else:
+                history.append({"role": m.role, "content": m.content})
         buf = ""
         aborted = False
         model = prefs.model or DEFAULT_MODEL
@@ -4001,22 +4076,73 @@ class ChatScreen:
 
         try:
             api_messages = build_api_messages(prefs, self.chat.system_prompt, history)
-            res = await run_completion(
-                api_key=prefs.api_key, model=model, messages=api_messages,
-                base_url=prefs.base_url or GROQ_BASE,
-                max_tokens=prefs.max_tokens, temperature=prefs.temperature,
-                stop=self.stop_event, usage_callback=_on_usage,
-                on_delta=lambda d, full: (setattr(ai_msg, "content", full),
-                                          self._paint_streaming(ai_msg)),
-                on_status=lambda t: (setattr(ai_msg, "status", t),
-                                     self._paint_streaming(ai_msg)),
-            )
-            buf = res["content"]
-            ai_msg.content = buf
-            aborted = bool(res["aborted"])
-            if res["error"] is not None and not aborted:
-                ai_msg.error = True
-                ai_msg.content = f"⚠️ {res['error'].message}"
+            # v1.6 agent mode: plugins expose tools the model may call
+            tools = self.app.plugins.manifest()
+            tools_broken = False      # model rejected the tools param once
+            if tools:
+                api_messages = api_messages + [
+                    {"role": "system", "content": TOOLS_SYSTEM_NOTE}]
+            loop_msgs = list(api_messages)
+            hops = 0
+            while True:
+                res = await run_completion(
+                    api_key=prefs.api_key, model=model, messages=loop_msgs,
+                    base_url=prefs.base_url or GROQ_BASE,
+                    max_tokens=prefs.max_tokens, temperature=prefs.temperature,
+                    stop=self.stop_event, usage_callback=_on_usage,
+                    tools=(None if (tools_broken or not tools) else tools),
+                    on_delta=lambda d, full: (setattr(ai_msg, "content", full),
+                                              self._paint_streaming(ai_msg)),
+                    on_status=lambda t: (setattr(ai_msg, "status", t),
+                                         self._paint_streaming(ai_msg)),
+                )
+                buf = res["content"]
+                ai_msg.content = buf
+                aborted = bool(res["aborted"])
+                if aborted:
+                    break
+                if res["error"] is not None:
+                    # some models reject function calling — retry once bare
+                    if (tools and not tools_broken
+                            and _tools_unsupported(res["error"].message)):
+                        tools_broken = True
+                        continue
+                    ai_msg.error = True
+                    ai_msg.content = f"⚠️ {res['error'].message}"
+                    break
+                if not res["tool_calls"]:
+                    break
+                if hops >= MAX_TOOL_HOPS:
+                    ai_msg.status = ""
+                    break
+                hops += 1
+                # execute every requested call, then let the model continue
+                for i, call in enumerate(res["tool_calls"]):
+                    tr = await self._execute_tool(ai_msg, call, f"call_{hops}_{i}")
+                loop_msgs.append({
+                    "role": "assistant", "content": res["content"] or "",
+                    "tool_calls": [
+                        {"id": c.get("id") or f"call_{hops}_{i}",
+                         "type": "function",
+                         "function": {"name": str(c.get("name") or ""),
+                                      "arguments": str(c.get("arguments") or "{}")}}
+                        for i, c in enumerate(res["tool_calls"])]})
+                for i, call in enumerate(res["tool_calls"]):
+                    tc = next((t for t in ai_msg.tool_calls
+                               if t.get("call_id") == (call.get("id")
+                                                      or f"call_{hops}_{i}")), None)
+                    payload = (tc or {}).get("output", "")
+                    loop_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": call.get("id") or f"call_{hops}_{i}",
+                        "content": str(payload)[:WS_READ_CAP]})
+                ai_msg.status = ""
+                self.rebuild()
+                self._scroll_bottom()
+                self.page.update()
+                if self.stop_event is not None and self.stop_event.is_set():
+                    aborted = True
+                    break
         except Exception as ex:  # noqa: BLE001
             ai_msg.error = True
             ai_msg.content = f"⚠️ {ex}"
@@ -4135,6 +4261,267 @@ class ChatScreen:
 
     async def copy_msg(self, msg: Msg) -> None:
         await copy_text(self.page, msg.content)
+
+    async def _run_command(self, text: str) -> None:
+        """Slash commands: instant local tools — no model call, works even
+        while a reply is streaming."""
+        parts = text[1:].split(None, 1)
+        cmd = (parts[0] if parts else "").lower().strip()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        pm = self.app.plugins
+        ctx = ToolContext(app=self.app, page=self.page, chat=self.chat,
+                          ws_root=self.store.workspace_for(self.chat.id))
+
+        def _done(output: str, ok: bool = True) -> None:
+            um = Msg(role="user", content=text, local=True)
+            am = Msg(role="assistant", content=output, local=True,
+                     model="slash")
+            if not ok:
+                am.error = True
+            self.chat.messages += [um, am]
+            if not self.chat.title:
+                self.chat.title = text[:48]
+            self.store.save_chat(self.chat)
+            self.rebuild()
+            self._scroll_bottom()
+            self.page.update()
+
+        if cmd in ("help", "?"):
+            _done("Commands (run instantly, no model):\n"
+                  "/ls — list this chat's workspace files\n"
+                  "/read <file> — show a file's content\n"
+                  "/write <file> <text> — save a text file\n"
+                  "/rm <file> — delete a file\n"
+                  "/tools — tools the model can use in this chat\n"
+                  "Anything else: just ask in plain language.")
+            return
+        if cmd == "tools":
+            lines = []
+            for p in pm.ready():
+                for t in p.tools():
+                    mark = " (needs your OK)" if t.danger else ""
+                    lines.append(f"{t.name}{mark} — {t.description[:90]}")
+            _done("\n".join(lines) if lines else
+                  "No plugins ready — enable some in Settings → Plugins.")
+            return
+        if cmd == "ls":
+            tr = await pm.execute("workspace", "list_files", {}, ctx)
+            _done(tr.output, tr.ok)
+            return
+        if cmd in ("read", "cat"):
+            if not rest:
+                _done("Usage: /read <file>", ok=False)
+                return
+            tr = await pm.execute("workspace", "read_file", {"name": rest}, ctx)
+            _done(tr.output, tr.ok)
+            return
+        if cmd == "write":
+            fname, _, content = rest.partition(" ")
+            if not fname or not content.strip():
+                _done("Usage: /write <file> <text>", ok=False)
+                return
+            tr = await pm.execute("workspace", "write_file",
+                                  {"name": fname, "content": content}, ctx)
+            _done(tr.output, tr.ok)
+            return
+        if cmd in ("rm", "del"):
+            if not rest:
+                _done("Usage: /rm <file>", ok=False)
+                return
+
+            def _rm():
+                async def _go():
+                    tr = await pm.execute("workspace", "delete_file",
+                                          {"name": rest}, ctx)
+                    _done(tr.output, tr.ok)
+                asyncio.ensure_future(_go())
+            confirm_dialog(self.page, f"Delete {rest}?",
+                           "This removes the file from this chat's workspace.",
+                           yes_text="Delete", on_yes=_rm)
+            return
+        _done(f"Unknown command /{cmd} — try /help", ok=False)
+
+    # ------------------------------------------------------------ v1.6 tools
+    async def _execute_tool(self, ai_msg: Msg, call: dict, fallback_id: str) -> "ToolResult":
+        """Run one tool the model asked for: permission gate → manager →
+        record a card on the bubble."""
+        raw_name = str(call.get("name") or "")
+        pid, _, tool_name = raw_name.partition("__")
+        try:
+            args = json.loads(call.get("arguments") or "{}")
+            if not isinstance(args, dict):
+                args = {}
+        except ValueError:
+            args = {}
+        found = self.app.plugins.find(pid, tool_name) if tool_name else None
+        if found is None:
+            tr = ToolResult.error(f"Unknown tool \"{raw_name}\".")
+            self._record_tool_call(ai_msg, call, fallback_id, raw_name, args, tr)
+            return tr
+        plugin, tool = found
+        gate = f"{pid}__{tool_name}"
+        if tool.danger and gate not in self._session_allowed:
+            verdict = await self._confirm_tool(plugin, tool, args)
+            if verdict == "no":
+                tr = ToolResult.error("The user denied this action.")
+                self._record_tool_call(ai_msg, call, fallback_id, raw_name, args, tr)
+                return tr
+            if verdict == "always":
+                self._session_allowed.add(gate)
+        ctx = ToolContext(app=self.app, page=self.page, chat=self.chat,
+                          ws_root=self.store.workspace_for(self.chat.id))
+        tr = await self.app.plugins.execute(pid, tool_name, args, ctx)
+        self._record_tool_call(ai_msg, call, fallback_id, raw_name, args, tr)
+        return tr
+
+    def _record_tool_call(self, ai_msg: Msg, call: dict, fallback_id: str,
+                          name: str, args: dict, tr: "ToolResult") -> None:
+        ai_msg.tool_calls = ai_msg.tool_calls + [{
+            "call_id": call.get("id") or fallback_id,
+            "name": name, "args": {k: v for k, v in (args or {}).items()
+                                   if isinstance(v, (str, int, float, bool))},
+            "ok": bool(tr.ok), "output": tr.short()}]
+        try:
+            self.store.save_chat(self.chat)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _confirm_tool(self, plugin: "Plugin", tool: "Tool",
+                            args: dict) -> str:
+        """Ask before a dangerous tool runs. Returns once | always | no."""
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        try:
+            preview = json.dumps(args, ensure_ascii=False)
+        except (TypeError, ValueError):
+            preview = str(args)
+        preview = preview if len(preview) <= 220 else preview[:220] + "…"
+
+        def _done(v):
+            if not fut.done():
+                fut.set_result(v)
+            try:
+                self.page.pop_dialog()
+            except Exception:  # noqa: BLE001
+                pass
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(f"Allow {plugin.name} to run?", size=18,
+                          weight=ft.FontWeight.W_700),
+            content=ft.Container(width=320, content=ft.Column([
+                ft.Text(f"{tool.name}", size=TS_BODY_MD,
+                        weight=ft.FontWeight.W_600),
+                ft.Text(preview, size=TS_LABEL_SM,
+                        font_family="monospace", selectable=True,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=8, tight=True)),
+            actions=[
+                ft.TextButton(content=ft.Text("Always in this chat"),
+                              on_click=lambda e: _done("always")),
+                ft.TextButton(content=ft.Text("Allow once"),
+                              on_click=lambda e: _done("once")),
+                ft.FilledButton(
+                    content=ft.Text("Deny", weight=ft.FontWeight.W_600),
+                    style=ft.ButtonStyle(
+                        bgcolor=ft.Colors.ERROR,
+                        color=ft.Colors.ON_ERROR),
+                    on_click=lambda e: _done("no")),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self.page.show_dialog(dlg)
+        try:
+            return await fut
+        except Exception:  # noqa: BLE001
+            return "no"
+
+    def open_workspace(self) -> None:
+        """Files sheet: what's saved in this chat's private workspace."""
+        page = self.page
+        ws = self.store.workspace_for(self.chat.id)
+        try:
+            files = sorted((p for p in ws.iterdir() if p.is_file()),
+                           key=lambda p: p.name.lower())
+        except OSError:
+            files = []
+
+        def _close():
+            try:
+                page.pop_dialog()
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _preview(f: Path) -> None:
+            try:
+                content = f.read_text("utf-8", errors="replace")[:8000]
+            except OSError:
+                content = "(could not read the file)"
+            dlg = ft.AlertDialog(
+                title=ft.Text(f.name, size=16, weight=ft.FontWeight.W_700),
+                content=ft.Container(
+                    width=340, height=420,
+                    content=ft.Column([
+                        ft.Container(content=ft.Text(
+                            content or "(empty file)", size=TS_BODY_MD,
+                            selectable=True, font_family="monospace"),
+                            expand=True, padding=ft.Padding.all(8),
+                            bgcolor=(ft.Colors.SURFACE_CONTAINER if self.dark
+                                     else ft.Colors.SURFACE_CONTAINER_LOWEST),
+                            border_radius=R_SM),
+                    ], spacing=8, scroll=ft.ScrollMode.AUTO)),
+                actions=[
+                    ft.TextButton(
+                        content=ft.Text("Copy"),
+                        on_click=lambda e: (asyncio.ensure_future(
+                            copy_text(page, content)),
+                            page.pop_dialog())),
+                    ft.FilledButton(content=ft.Text("Close"),
+                                    on_click=lambda e: page.pop_dialog()),
+                ],
+                actions_alignment=ft.MainAxisAlignment.END,
+            )
+            page.show_dialog(dlg)
+
+        rows = [ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.DESCRIPTION_OUTLINED, size=16,
+                        color=ft.Colors.SECONDARY),
+                ft.Text(f.name, size=TS_BODY_MD, expand=True, max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS),
+                ft.Text(f"{f.stat().st_size:,} B", size=TS_LABEL_SM,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=8), ink=True, on_click=lambda e, ff=f: _preview(ff),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+        ) for f in files]
+        if not rows:
+            rows = [ft.Container(padding=ft.Padding.all(12),
+                                content=ft.Text(
+                "No files yet. Ask the model to save one, or use "
+                "/write <file> <text>.", size=TS_BODY_SM,
+                color=ft.Colors.ON_SURFACE_VARIANT))]
+        sheet = ft.BottomSheet(
+            content=ft.Container(
+                padding=ft.Padding.symmetric(vertical=8, horizontal=8),
+                content=ft.Column([
+                    ft.Row([
+                        ft.Icon(ft.Icons.FOLDER_OPEN, size=16,
+                                color=ft.Colors.SECONDARY),
+                        ft.Text("Workspace files", size=16,
+                                weight=ft.FontWeight.W_700),
+                        ft.Container(expand=True),
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18,
+                                      on_click=lambda e: _close()),
+                    ], spacing=4),
+                    ft.Divider(height=1),
+                    ft.Container(height=8),
+                    *rows,
+                ], spacing=2, tight=True, scroll=ft.ScrollMode.AUTO),
+            ),
+            show_drag_handle=True,
+            on_dismiss=lambda e: None,
+        )
+        page.show_dialog(sheet)
 
     def remove_queued(self, msg: Msg) -> None:
         """Drop one queued message (the ✕ on its chip)."""
@@ -5240,6 +5627,46 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     )
 
     # ---- generation
+    # ---- v1.6 plugins: one row per plugin; tap to configure
+    def _plugin_rows():
+        pm = getattr(app, "plugins", None)
+        if pm is None:
+            return [ft.Text("Plugins unavailable")]
+        rows = []
+        for p in pm.all():
+            enabled = pm.is_enabled(p.id)
+            missing = p.missing_secrets(pm.secrets(p.id))
+            state = ("" if enabled and not missing
+                     else " — needs setup" if enabled else "")
+            rows.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(p.icon, size=20, color=accent),
+                    ft.Column([
+                        ft.Row([
+                            ft.Text(p.name, size=TS_BODY_MD,
+                                    weight=ft.FontWeight.W_600),
+                            ft.Text(f"{len(p.tools())} tools",
+                                    size=TS_LABEL_SM,
+                                    color=ft.Colors.ON_SURFACE_VARIANT),
+                        ], spacing=8),
+                        ft.Text(p.description[:96] + ("…" if len(p.description) > 96 else ""),
+                                size=TS_LABEL_SM, max_lines=2,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                                color=ft.Colors.ON_SURFACE_VARIANT),
+                        *( [ft.Text("Add credentials to use this plugin",
+                                    size=TS_LABEL_SM, color=accent)]
+                           if missing and enabled else [] ),
+                    ], spacing=2, expand=True),
+                    ft.Switch(value=enabled, on_click=lambda e, pid=p.id: (
+                        app.plugins.set_enabled(pid, e.control.value),
+                        toast(page, ("Enabled" if e.control.value else "Disabled")
+                              + " — affects new replies"))),
+                ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ink=True, on_click=lambda e, pid=p.id: app.open_plugin_sheet(pid),
+                padding=ft.Padding.symmetric(vertical=6),
+            ))
+        return rows
+
     temp_val = ft.Text(f"{prefs.temperature:.1f}", size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT)
     temp_slider = ft.Slider(min=0, max=2, divisions=20, value=prefs.temperature,
                             active_color=accent, label="{value}",
@@ -5665,6 +6092,8 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                     temp_slider, temp_help, max_tok)),
                 section(ft.Icons.ARTICLE_OUTLINED, "System prompt", card(sys_field, ft.Row([reset_sys]))),
                 section(ft.Icons.PALETTE_OUTLINED, "Theme", card(theme_seg)),
+                section(ft.Icons.EXTENSION, "Plugins",
+                        card(*_plugin_rows())),
                 section(ft.Icons.FORMAT_SIZE, "Chat", chat_display_card),
                 section(ft.Icons.RECORD_VOICE_OVER, "Voice", voice_card),
                 section(ft.Icons.BACKUP, "Backup", backup_card),
@@ -5769,6 +6198,133 @@ class TakApp:
         asyncio.ensure_future(self.refresh_models(silent=True))
         self.scheduler.start()
         self._render()
+
+    def open_plugin_sheet(self, pid: str) -> None:
+        """Configure one plugin: enable switch, credentials, tool list,
+        test-connection."""
+        page = self.page
+        pm = self.plugins
+        p = pm.get(pid)
+        if p is None:
+            return
+        stored = pm.secrets(pid)
+
+        def _close():
+            try:
+                page.pop_dialog()
+            except Exception:  # noqa: BLE001
+                pass
+
+        fields: dict = {}
+        for spec in p.secrets_schema:
+            f = ft.TextField(
+                label=spec.label, value=stored.get(spec.key, ""),
+                password=spec.password, can_reveal_password=spec.password,
+                hint_text=spec.help[:70], dense=True, filled=True,
+                border_radius=R_FIELD)
+            if spec.help:
+                f.hint_text = None
+                f.helper_text = spec.help[:110]
+            fields[spec.key] = f
+
+        enable = ft.Switch(value=pm.is_enabled(pid),
+                           on_click=lambda e: (
+                               pm.set_enabled(pid, e.control.value),
+                               page.update()))
+
+        test_lbl = ft.Text("", size=TS_BODY_SM)
+        test_btn = ft.OutlinedButton(
+            content=ft.Text("Test connection"),
+            icon=ft.Icons.WIFI_TETHERING,
+            on_click=lambda e: asyncio.ensure_future(_test()))
+
+        async def _test():
+            vals = {k: (f.value or "").strip() for k, f in fields.items()}
+            missing = p.missing_secrets(vals)
+            if missing:
+                test_lbl.value = f"Fill in: {', '.join(missing)}"
+                test_lbl.color = ft.Colors.ERROR
+                page.update()
+                return
+            test_btn.disabled = True
+            test_lbl.value = "Checking…"
+            test_lbl.color = ft.Colors.ON_SURFACE_VARIANT
+            page.update()
+            loop = asyncio.get_running_loop()
+            ok, msg = await loop.run_in_executor(
+                None, lambda: p.test_connection(vals))
+            test_btn.disabled = False
+            test_lbl.value = ("✓ " if ok else "✗ ") + msg
+            test_lbl.color = (ft.Colors.SECONDARY if ok else ft.Colors.ERROR)
+            page.update()
+
+        def _save():
+            vals = {k: (f.value or "").strip() for k, f in fields.items()}
+            pm.set_secrets(pid, vals)
+            _close()
+            toast(page, f"{p.name} settings saved")
+
+        tool_rows = []
+        for t in p.tools():
+            tool_rows.append(ft.Row([
+                ft.Icon(ft.Icons.BUILD_CIRCLE_ROUNDED, size=13,
+                        color=ft.Colors.SECONDARY),
+                ft.Text(t.name, size=TS_BODY_SM, weight=ft.FontWeight.W_600),
+                ft.Text(("(needs your OK)" if t.danger else ""), size=TS_LABEL_SM,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=8))
+
+        content_rows = [
+            ft.Row([
+                ft.Icon(p.icon, size=20, color=ACCENT if self.dark else ACCENT_DARK),
+                ft.Column([
+                    ft.Text(p.name, size=18, weight=ft.FontWeight.W_700),
+                    ft.Text(f"v{p.version} · {p.author}", size=TS_LABEL_SM,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                ], spacing=1, expand=True),
+                enable,
+            ], spacing=12),
+            ft.Text(p.description, size=TS_BODY_SM,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+        ]
+        if fields:
+            content_rows.append(ft.Divider(height=1))
+            content_rows.append(ft.Text("Credentials", size=TS_LABEL_SM,
+                                        weight=ft.FontWeight.W_700,
+                                        color=ACCENT if self.dark else ACCENT_DARK))
+            content_rows.extend(fields.values())
+            content_rows.append(ft.Row(
+                [test_btn, ft.Container(expand=True), test_lbl],
+                spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        content_rows.append(ft.Divider(height=1))
+        content_rows.append(ft.Text("Tools", size=TS_LABEL_SM,
+                                    weight=ft.FontWeight.W_700,
+                                    color=ACCENT if self.dark else ACCENT_DARK))
+        content_rows.extend(tool_rows)
+
+        sheet = ft.BottomSheet(
+            content=ft.Container(
+                padding=ft.Padding.symmetric(vertical=8, horizontal=16),
+                content=ft.Column([
+                    ft.Row([
+                        ft.Container(expand=True),
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=20,
+                                      on_click=lambda e: _close()),
+                    ], spacing=4),
+                    *content_rows,
+                    ft.Container(height=4),
+                    ft.FilledButton(content=ft.Text("Save"),
+                                   expand=True,
+                                   style=ft.ButtonStyle(
+                                       shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+                                   on_click=lambda e: _save()),
+                ], spacing=10, tight=True, scroll=ft.ScrollMode.AUTO,
+                    expand=True),
+            ),
+            show_drag_handle=True,
+            on_dismiss=lambda e: None,
+        )
+        page.show_dialog(sheet)
 
     def open_settings(self) -> None:
         self.view = "settings"
@@ -6732,6 +7288,10 @@ class TakApp:
             center_title=False,
             bgcolor=ft.Colors.SURFACE,
             actions=[
+                # v1.6: this chat's workspace files (plugins)
+                ft.IconButton(
+                    icon=ft.Icons.FOLDER_OPEN, tooltip="Chat workspace files",
+                    on_click=lambda e: cs.open_workspace()),
                 # quick model switch without leaving the chat (v1.4)
                 ft.IconButton(
                     icon=ft.Icons.TUNE, tooltip="Switch model",
