@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -2129,6 +2129,1779 @@ class WebPlugin(Plugin):
         return [_WebFetch()]
 
 
+# ============================================================ shared helpers
+# (used by the network/data plugins below; stdlib only)
+import ast as _ast                        # noqa: E402  (safe evaluator)
+import datetime as _dt                     # noqa: E402
+import random as _rnd                      # noqa: E402
+import secrets as _sec                     # noqa: E402
+import math as _m                          # noqa: E402
+try:                                       # zoneinfo: absent on some builds
+    from zoneinfo import ZoneInfo as _ZoneInfo
+except Exception:                           # noqa: BLE001
+    _ZoneInfo = None
+
+
+def _ok_url(u: str) -> bool:
+    return str(u or "").strip().lower().startswith(("http://", "https://"))
+
+
+def _http_json(url: str, timeout: float = 12.0, headers: Optional[dict] = None):
+    """GET JSON. Returns (status, parsed_obj_or_raw_text)."""
+    if not _ok_url(url):
+        return 0, "Only http(s) URLs are allowed."
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+        **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read(400_000).decode("utf-8", "replace")
+            try:
+                return r.status, json.loads(raw) if raw else {}
+            except ValueError:
+                return r.status, raw
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", "replace")[:400]
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, raw
+        except Exception:  # noqa: BLE001
+            return e.code, ""
+    except Exception as ex:  # noqa: BLE001
+        return 0, f"Request failed: {ex}"
+
+
+def _http_bytes(url: str, timeout: float = 20.0):
+    """GET bytes (images, downloads). Returns (status, bytes)."""
+    if not _ok_url(url):
+        return 0, b""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(4_000_000)
+    except Exception as ex:  # noqa: BLE001
+        return 0, str(ex).encode("utf-8", "replace")
+
+
+def _parse_naive(text):
+    """Wall-clock datetime (naive) — no device-timezone interpretation;
+    the caller attaches its own zone."""
+    t = str(text or "").strip()
+    if not t:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
+                "%d/%m/%Y %H:%M", "%d/%m/%Y", "%H:%M", "%H:%M:%S"):
+        try:
+            return _dt.datetime.strptime(t, fmt)
+        except ValueError:
+            continue
+    try:
+        d = _dt.datetime.fromisoformat(t.replace("Z", "+00:00"))
+        return d.replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _pnum(v, default=None):
+    """Tolerant float parse for tool args."""
+    try:
+        return float(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_dt(text, now: Optional[float] = None) -> Optional[float]:
+    """Flexible datetime → epoch. Accepts '2026-12-22 18:00', '18:00'
+    (today, or tomorrow if already past), ISO strings, 'YYYY-MM-DD'."""
+    t = str(text or "").strip()
+    if not t:
+        return None
+    now = now if now is not None else time.time()
+    today = _dt.datetime.fromtimestamp(now)
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
+                "%d/%m/%Y %H:%M", "%d/%m/%Y", "%H:%M", "%H:%M:%S"):
+        try:
+            d = _dt.datetime.strptime(t, fmt)
+        except ValueError:
+            continue
+        if fmt.startswith("%H"):
+            d = d.replace(year=today.year, month=today.month, day=today.day)
+            if d.timestamp() <= now:
+                d = d + _dt.timedelta(days=1)
+        return d.timestamp()
+    try:
+        return _dt.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _pdata_path(app, name: str):
+    d = getattr(app, "store", None)
+    base = getattr(d, "dir", None) if d is not None else None
+    return (base / "plugin-data") if base is not None else None
+
+
+def _pdata_load(app, name: str, default):
+    p = _pdata_path(app, name)
+    if p is None:
+        return default
+    try:
+        return json.loads((p / f"{name}.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _pdata_save(app, name: str, data) -> bool:
+    p = _pdata_path(app, name)
+    if p is None:
+        return False
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        atomic_write(p / f"{name}.json",
+                      json.dumps(data, ensure_ascii=False, indent=1))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+# ================================================================ time plugin
+class _TimeNow(Tool):
+    name = "now"
+    description = ("Current local date & time on this device, plus UTC and "
+                   "the Unix epoch. Use before any time math.")
+
+    def run(self, ctx, **kw):
+        n = time.time()
+        lt = time.localtime(n)
+        utc = _dt.datetime.fromtimestamp(n, _dt.timezone.utc)
+        return ToolResult.text(
+            f"Local: {time.strftime('%Y-%m-%d %H:%M:%S', lt)} "
+            f"({time.strftime('%A', lt)})\n"
+            f"UTC: {utc.strftime('%Y-%m-%d %H:%M:%S')}\nEpoch: {int(n)}",
+            epoch=int(n))
+
+
+class _TimeConvert(Tool):
+    name = "convert_time"
+    description = ("Convert a date-time between time zones. Zones: IANA "
+                   "names (Asia/Tehran, Europe/London) or UTC offsets "
+                   "(+03:30, -5, UTC+2). Example: 2026-03-20 18:00 from "
+                   "Asia/Tehran to America/New_York.")
+    params = (ToolParam("datetime", "string", "e.g. 2026-03-20 18:00"),
+              ToolParam("from_tz", "string", "Source zone or offset"),
+              ToolParam("to_tz", "string", "Target zone or offset"))
+
+    def _zone(self, spec: str):
+        z = str(spec or "").strip()
+        if not z:
+            return None, "empty zone"
+        low = z.upper().replace(" ", "")
+        if low.startswith("UTC"):
+            low = low[3:] or "+00:00"
+        if low and (low[0] in "+-") and low[1:].replace(":", "").replace(".", "").isdigit():
+            sign = -1 if low[0] == "-" else 1
+            body = low[1:].replace(":", "")
+            if "." in body:
+                hh, mm = body.split(".", 1)
+                mm = float("0." + mm) * 60.0
+            elif len(body) <= 2:
+                hh, mm = body, 0
+            else:
+                hh, mm = body[:-2], body[-2:]
+            try:
+                delta = _dt.timedelta(hours=float(hh), minutes=float(mm))
+            except ValueError:
+                return None, "bad offset"
+            return _dt.timezone(sign * delta), None
+        if _ZoneInfo is not None:
+            try:
+                return _ZoneInfo(z), None
+            except Exception:  # noqa: BLE001
+                return None, f"unknown zone \"{z}\""
+        return None, ("IANA zones unavailable on this build — use offsets "
+                      "like +03:30")
+
+    def run(self, ctx, datetime="", from_tz="", to_tz="", **kw):
+        z1, e1 = self._zone(from_tz)
+        z2, e2 = self._zone(to_tz)
+        for err in (e1, e2):
+            if err:
+                return ToolResult.error(err)
+        naive = _parse_naive(datetime)
+        if naive is None:
+            return ToolResult.error("Couldn't read that date-time. Use "
+                                    "e.g. 2026-03-20 18:00.")
+        d = naive.replace(tzinfo=z1)
+        out = d.astimezone(z2)
+        return ToolResult.text(
+            f"{d.strftime('%Y-%m-%d %H:%M')} {from_tz}  =  "
+            f"{out.strftime('%Y-%m-%d %H:%M')} {to_tz}")
+
+
+class _TimeDiff(Tool):
+    name = "date_diff"
+    description = "Days between two dates (b − a). Accepts YYYY-MM-DD."
+    params = (ToolParam("a", "string", "First date"),
+              ToolParam("b", "string", "Second date"))
+
+    def run(self, ctx, a="", b="", **kw):
+        ea, eb = _parse_dt(a), _parse_dt(b)
+        if ea is None or eb is None:
+            return ToolResult.error("Couldn't read one of the dates.")
+        days = (eb - ea) / 86400.0
+        return ToolResult.text(f"{days:+.1f} days "
+                               f"(b is {'after' if days >= 0 else 'before'} a)",
+                               days=round(days, 3))
+
+
+class _TimeCountdown(Tool):
+    name = "countdown"
+    description = ("Time until (or since) a date-time. Accepts "
+                   "'2026-12-31 23:59' or just '18:00'.")
+    params = (ToolParam("when", "string", "Target date-time"),)
+
+    def run(self, ctx, when="", **kw):
+        ep = _parse_dt(when)
+        if ep is None:
+            return ToolResult.error("Couldn't read that date-time.")
+        now = time.time()
+        d = _dt.datetime.fromtimestamp(ep)
+        delta = ep - now
+        if delta >= 0:
+            secs = int(delta)
+            txt = (f"{secs // 86400}d {secs % 86400 // 3600}h "
+                   f"{secs % 3600 // 60}m until {d.strftime('%Y-%m-%d %H:%M')}")
+        else:
+            secs = int(-delta)
+            txt = (f"{secs // 86400}d {secs % 86400 // 3600}h "
+                   f"{secs % 3600 // 60}m ago ({d.strftime('%Y-%m-%d %H:%M')})")
+        return ToolResult.text(txt)
+
+
+class TimePlugin(Plugin):
+    id = "time"
+    name = "Time & dates"
+    icon = ft.Icons.SCHEDULE
+    description = ("Current time, time-zone conversion (incl. IANA names "
+                   "and offsets), date differences and countdowns.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_TimeNow(), _TimeConvert(), _TimeDiff(), _TimeCountdown()]
+
+
+# ================================================================ math plugin
+_MATH_FUNCS = {}
+
+
+def _safe_eval(expr: str):
+    """Evaluate an arithmetic expression without eval(). Returns
+    (ok, value_or_error)."""
+    import operator as _op
+    bins = {_ast.Add: _op.add, _ast.Sub: _op.sub, _ast.Mult: _op.mul,
+            _ast.Div: _op.truediv, _ast.FloorDiv: _op.floordiv,
+            _ast.Mod: _op.mod, _ast.Pow: _op.pow}
+    unis = {_ast.USub: _op.neg, _ast.UAdd: _op.pos}
+    funcs = {"sqrt": lambda x: _m.sqrt(x), "sin": _m.sin, "cos": _m.cos,
+             "tan": _m.tan, "log": _m.log, "log2": _m.log2,
+             "log10": _m.log10, "log1p": _m.log1p, "exp": _m.exp,
+             "abs": abs, "round": round, "floor": _m.floor,
+             "ceil": _m.ceil, "min": min, "max": max, "hypot": _m.hypot,
+             "degrees": _m.degrees, "radians": _m.radians}
+    consts = {"pi": _m.pi, "e": _m.e, "tau": _m.tau}
+    expr = str(expr or "").strip().replace("^", "**")
+    if not expr or len(expr) > 300:
+        return False, "Expression missing or too long."
+
+    def ev(node, depth=0):
+        if depth > 40:
+            raise ValueError("too deeply nested")
+        if isinstance(node, _ast.Expression):
+            return ev(node.body, depth + 1)
+        if isinstance(node, _ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, _ast.Name):
+            if node.id in consts:
+                return consts[node.id]
+            raise ValueError(f"unknown name '{node.id}'")
+        if isinstance(node, _ast.BinOp) and type(node.op) in bins:
+            left, right = ev(node.left, depth + 1), ev(node.right, depth + 1)
+            if isinstance(node.op, _ast.Pow) and abs(right) > 4096:
+                raise ValueError("exponent too large")
+            return bins[type(node.op)](left, right)
+        if isinstance(node, _ast.UnaryOp) and type(node.op) in unis:
+            return unis[type(node.op)](ev(node.operand, depth + 1))
+        if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name) \
+                and node.func.id in funcs and not node.keywords:
+            return funcs[node.func.id](*[ev(a, depth + 1) for a in node.args])
+        raise ValueError("only numbers, + - * / // % **, ( ) and math "
+                         "functions are allowed")
+
+    try:
+        tree = _ast.parse(expr, mode="eval")
+        val = ev(tree)
+        if isinstance(val, complex) or val != val or val in (float("inf"), float("-inf")):
+            return False, "Result is not a finite number."
+        out = int(val) if float(val).is_integer() and abs(val) < 1e15 else round(float(val), 8)
+        return True, out
+    except ZeroDivisionError:
+        return False, "Division by zero."
+    except (ValueError, SyntaxError, TypeError, OverflowError) as ex:
+        return False, str(ex)
+
+
+class _MathCalc(Tool):
+    name = "calculate"
+    description = ("Precise arithmetic: + - * / // % **, parentheses, "
+                   "pi/e/tau, sqrt/sin/cos/tan/log/exp/abs/round/floor/"
+                   "ceil/min/max. Use for ANY math instead of guessing.")
+    params = (ToolParam("expression", "string", "e.g. (2+3)**4 / sqrt(2)"),)
+
+    def run(self, ctx, expression="", **kw):
+        ok, val = _safe_eval(expression)
+        if not ok:
+            return ToolResult.error(str(val))
+        return ToolResult.text(f"{expression.strip()} = {val}", value=val)
+
+
+_UNITS = {   # category -> {unit: factor-to-base}
+    "length": {"mm": .001, "cm": .01, "m": 1, "km": 1000, "in": .0254,
+               "inch": .0254, "ft": .3048, "foot": .3048, "yd": .9144,
+               "yard": .9144, "mi": 1609.344, "mile": 1609.344,
+               "nmi": 1852},
+    "mass": {"mg": 1e-6, "g": .001, "kg": 1, "t": 1000, "tonne": 1000,
+             "oz": .028349523125, "ounce": .028349523125,
+             "lb": .45359237, "pound": .45359237, "lbs": .45359237,
+             "st": 6.35029318, "stone": 6.35029318},
+    "volume": {"ml": .001, "l": 1, "liter": 1, "litre": 1, "m3": 1000,
+               "tsp": .00492892159375, "tbsp": .01478676478125,
+               "cup": .2365882365, "pt": .473176473, "pint": .473176473,
+               "qt": .946352946, "quart": .946352946,
+               "gal": 3.785411784, "gallon": 3.785411784,
+               "floz": .0295735295625},
+    "data": {"b": 1, "byte": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
+             "kib": 1024, "mib": 1048576, "gib": 1073741824,
+             "tib": 1099511627776},
+    "speed": {"mps": 1, "kmh": 1 / 3.6, "kph": 1 / 3.6, "mph": .44704,
+              "knot": .514444, "kn": .514444, "fts": .3048},
+}
+
+
+def _temp_convert(v: float, f: str, t: str):
+    src = f[0].lower()
+    dst = t[0].lower()
+    c = {"c": v, "f": (v - 32) * 5 / 9, "k": v - 273.15}[src]
+    return {"c": c, "f": c * 9 / 5 + 32, "k": c + 273.15}[dst]
+
+
+class _MathUnits(Tool):
+    name = "unit_convert"
+    description = ("Convert between units: length (m, km, in, ft, mi…), "
+                   "mass (g, kg, oz, lb, st…), volume (ml, l, cup, gal…), "
+                   "data (kb, mb, gib…), speed (kmh, mph, knot), "
+                   "temperature (c, f, k).")
+    params = (ToolParam("value", "string", "Number to convert"),
+              ToolParam("from_unit", "string", "e.g. km"),
+              ToolParam("to_unit", "string", "e.g. mi"))
+
+    def run(self, ctx, value="", from_unit="", to_unit="", **kw):
+        v = _pnum(value)
+        if v is None:
+            return ToolResult.error(f"'{value}' is not a number.")
+        fu, tu = str(from_unit or "").strip().lower(), str(to_unit or "").strip().lower()
+        if not fu or not tu:
+            return ToolResult.error("Give both units, e.g. 5 km to mi.")
+        if fu[0] in "cfk" and tu[0] in "cfk" and len(fu) <= 3 and len(tu) <= 3 \
+                and (fu in ("c", "f", "k", "cel", "fah", "kel")
+                     or fu[0] in "cfk" and fu not in _UNITS["data"]
+                     and fu not in _UNITS["length"]):
+            return ToolResult.text(f"{v} {fu} = {round(_temp_convert(v, fu, tu), 4)} {tu}")
+        for cat, table in _UNITS.items():
+            if fu in table and tu in table:
+                out = v * table[fu] / table[tu]
+                out = int(out) if float(out).is_integer() else round(out, 6)
+                return ToolResult.text(f"{v} {fu} = {out} {tu}",
+                                       value=out, category=cat)
+        return ToolResult.error(
+            f"Don't know that pair ({fu} → {tu}). Length, mass, volume, "
+            "data, speed and temperature (c/f/k) are supported.")
+
+
+class MathPlugin(Plugin):
+    id = "math"
+    name = "Calculator & units"
+    icon = ft.Icons.CALCULATE
+    description = ("Exact arithmetic (never guess numbers) and unit "
+                   "conversions: length, mass, volume, data, speed, "
+                   "temperature.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_MathCalc(), _MathUnits()]
+
+
+# ================================================================ text plugin
+class _TextStats(Tool):
+    name = "text_stats"
+    description = "Word/character counts, sentence count and reading time."
+    params = (ToolParam("text", "string", "Text to analyze"),)
+
+    def run(self, ctx, text="", **kw):
+        t = str(text or "")
+        words = t.split()
+        sents = [x for x in re.split(r"[.!?]+(?:\s|$)", t) if x.strip()]
+        return ToolResult.text(
+            f"Words: {len(words)}\nCharacters: {len(t)} "
+            f"(no spaces: {len(t) - t.count(' ')})\n"
+            f"Sentences: {len(sents)}\nReading time: ~"
+            f"{max(1, round(len(words) / 200))} min")
+
+
+class _TextCase(Tool):
+    name = "text_case"
+    description = ("Change case: lower, upper, title, sentence, snake, "
+                   "kebab, camel, pascal.")
+    params = (ToolParam("text", "string", "Text"),
+              ToolParam("to", "string", "lower|upper|title|sentence|snake|kebab|camel|pascal"))
+
+    def run(self, ctx, text="", to="", **kw):
+        t = str(text or "")
+        mode = str(to or "").strip().lower()
+        words = re.split(r"[^A-Za-z0-9]+", t) if t else []
+        words = [w for w in words if w]
+        table = {
+            "lower": lambda: t.lower(), "upper": lambda: t.upper(),
+            "title": lambda: t.title(),
+            "sentence": lambda: (t[:1].upper() + t[1:].lower()) if t else t,
+            "snake": lambda: "_".join(w.lower() for w in words),
+            "kebab": lambda: "-".join(w.lower() for w in words),
+            "camel": lambda: (words[0].lower()
+                               + "".join(w.capitalize() for w in words[1:])) if words else "",
+            "pascal": lambda: "".join(w.capitalize() for w in words),
+        }
+        fn = table.get(mode)
+        if fn is None:
+            return ToolResult.error("to must be one of: " +
+                                   ", ".join(table))
+        return ToolResult.text(fn())
+
+
+class _TextLines(Tool):
+    name = "text_lines"
+    description = ("Line ops: sort, sort_desc, reverse, dedupe, number, "
+                   "shuffle.")
+    params = (ToolParam("text", "string", "Multi-line text"),
+              ToolParam("op", "string", "sort|sort_desc|reverse|dedupe|number|shuffle"))
+
+    def run(self, ctx, text="", op="", **kw):
+        lines = str(text or "").splitlines()
+        op = str(op or "").strip().lower()
+        table = {
+            "sort": lambda: sorted(lines),
+            "sort_desc": lambda: sorted(lines, reverse=True),
+            "reverse": lambda: lines[::-1],
+            "dedupe": lambda: list(dict.fromkeys(lines)),
+            "number": lambda: [f"{i + 1}. {l}" for i, l in enumerate(lines)],
+            "shuffle": lambda: _rnd.sample(lines, len(lines)),
+        }
+        fn = table.get(op)
+        if fn is None:
+            return ToolResult.error("op must be one of: " + ", ".join(table))
+        return ToolResult.text("\n".join(fn()))
+
+
+class _TextBase64(Tool):
+    name = "text_base64"
+    description = "Base64-encode or decode text."
+    params = (ToolParam("text", "string", "Text or base64"),
+              ToolParam("decode", "boolean", "Decode instead of encode",
+                        required=False))
+
+    def run(self, ctx, text="", decode=False, **kw):
+        import base64 as _b64
+        t = str(text or "")
+        try:
+            if decode:
+                return ToolResult.text(_b64.b64decode(t.strip() + "=" *
+                                (-len(t.strip()) % 4), validate=False)
+                                .decode("utf-8", "replace"))
+            return ToolResult.text(_b64.b64encode(t.encode("utf-8")).decode("ascii"))
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Base64 failed: {ex}")
+
+
+class _TextUrl(Tool):
+    name = "text_url"
+    description = "URL percent-encode or decode text."
+    params = (ToolParam("text", "string", "Text or URL"),
+              ToolParam("decode", "boolean", "Decode instead of encode",
+                        required=False))
+
+    def run(self, ctx, text="", decode=False, **kw):
+        t = str(text or "")
+        try:
+            if decode:
+                return ToolResult.text(urllib.parse.unquote(t))
+            return ToolResult.text(urllib.parse.quote(t, safe=""))
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"URL coding failed: {ex}")
+
+
+class _TextJson(Tool):
+    name = "text_json"
+    description = "Validate and pretty-print JSON."
+    params = (ToolParam("text", "string", "JSON text"),)
+
+    def run(self, ctx, text="", **kw):
+        try:
+            obj = json.loads(str(text or ""))
+            return ToolResult.text(json.dumps(obj, ensure_ascii=False, indent=2))
+        except ValueError as ex:
+            return ToolResult.error(f"Invalid JSON: {ex}")
+
+
+class TextPlugin(Plugin):
+    id = "text"
+    name = "Text utilities"
+    icon = ft.Icons.TEXT_FIELDS
+    description = ("Word counts, case conversions, line ops (sort/dedupe), "
+                   "base64, URL encoding and JSON pretty-printing.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_TextStats(), _TextCase(), _TextLines(), _TextBase64(),
+                _TextUrl(), _TextJson()]
+
+
+# ============================================================== random plugin
+class _RndDice(Tool):
+    name = "dice"
+    description = "Roll dice."
+    params = (ToolParam("count", "number", "How many dice (1-50)", required=False),
+              ToolParam("sides", "number", "Sides per die (2-1000)", required=False))
+
+    def run(self, ctx, count=1, sides=6, **kw):
+        try:
+            n, sd = max(1, min(50, int(count))), max(2, min(1000, int(sides)))
+        except (TypeError, ValueError):
+            n, sd = 1, 6
+        rolls = [_rnd.randint(1, sd) for _ in range(n)]
+        return ToolResult.text(" 🂠 ".join(str(r) for r in rolls) +
+                               f"  (total {sum(rolls)})", rolls=rolls)
+
+
+class _RndCoin(Tool):
+    name = "coin"
+    description = "Flip a coin (or several)."
+    params = (ToolParam("flips", "number", "How many (1-100)", required=False),)
+
+    def run(self, ctx, flips=1, **kw):
+        try:
+            n = max(1, min(100, int(flips)))
+        except (TypeError, ValueError):
+            n = 1
+        res = ["Heads" if _rnd.random() < .5 else "Tails" for _ in range(n)]
+        return ToolResult.text(" ".join(res), heads=res.count("Heads"),
+                              tails=res.count("Tails"))
+
+
+class _RndNumber(Tool):
+    name = "random_number"
+    description = "Random number between min and max (inclusive)."
+    params = (ToolParam("min", "string", "Lower bound", required=False),
+              ToolParam("max", "string", "Upper bound", required=False))
+
+    def run(self, ctx, min="1", max="100", **kw):
+        lo = _pnum(min, 1.0)
+        hi = _pnum(max, 100.0)
+        if lo is None or hi is None or lo > hi:
+            return ToolResult.error("Need numbers with min ≤ max.")
+        v = _rnd.uniform(lo, hi)
+        if float(v).is_integer():
+            v = int(v)
+        return ToolResult.text(f"{round(v, 4)} (between {lo} and {hi})",
+                               value=v)
+
+
+class _RndPick(Tool):
+    name = "random_pick"
+    description = ("Pick one option from a comma- or newline-separated "
+                   "list (e.g. restaurants, names).")
+    params = (ToolParam("items", "string", "The options"),)
+
+    def run(self, ctx, items="", **kw):
+        opts = [x.strip() for x in re.split(r"[,\n]", str(items or "")) if x.strip()]
+        if len(opts) < 2:
+            return ToolResult.error("Give at least two options, separated "
+                                   "by commas or new lines.")
+        return ToolResult.text(_rnd.choice(opts))
+
+
+class _RndShuffle(Tool):
+    name = "random_shuffle"
+    description = "Shuffle lines (e.g. to pick a random order)."
+    params = (ToolParam("text", "string", "One item per line"),)
+
+    def run(self, ctx, text="", **kw):
+        lines = [l for l in str(text or "").splitlines() if l.strip()]
+        if len(lines) < 2:
+            return ToolResult.error("Give at least two lines.")
+        _rnd.shuffle(lines)
+        return ToolResult.text("\n".join(lines))
+
+
+class RandomPlugin(Plugin):
+    id = "random"
+    name = "Random & dice"
+    icon = ft.Icons.CASINO
+    description = ("Dice, coin flips, random numbers, picking from lists "
+                   "and shuffling.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_RndDice(), _RndCoin(), _RndNumber(), _RndPick(), _RndShuffle()]
+
+
+# ============================================================ passwords plugin
+_SIMILAR = "Il1O0o5S2B8"
+
+
+class _PwGen(Tool):
+    name = "password"
+    description = ("Generate a strong random password. symbols=off gives "
+                   "letters+digits only; exclude_similar drops lookalikes "
+                   "(l1I 0O 5S…).")
+    params = (ToolParam("length", "number", "Length 8-128 (default 20)",
+                        required=False),
+              ToolParam("symbols", "boolean", "Include !@#$… (default true)",
+                        required=False),
+              ToolParam("exclude_similar", "boolean",
+                        "Drop lookalike characters", required=False))
+
+    def run(self, ctx, length=20, symbols=True, exclude_similar=False, **kw):
+        try:
+            n = max(8, min(128, int(length)))
+        except (TypeError, ValueError):
+            n = 20
+        lower = "abcdefghijkmnpqrstuvwxyz"
+        upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+        digits = "23456789"
+        sym = "!@#$%^&*-_=+?"
+        if not exclude_similar:
+            lower += "lio"
+            upper += "IO"
+            digits += "01"
+        pool = lower + upper + digits + (sym if symbols else "")
+        pw = "".join(_sec.choice(pool) for _ in range(n))
+        return ToolResult.text(pw, length=n)
+
+
+class _PwPhrase(Tool):
+    name = "passphrase"
+    description = ("Memorable passphrase of random common words "
+                   "(default 4 words joined by '-').")
+    params = (ToolParam("words", "number", "Word count 3-8", required=False),
+              ToolParam("separator", "string", "Join character (default '-')",
+                        required=False))
+
+    WORDS = ("apple river stone cloud light tiger forest paper ocean "
+             "music bridge candle window garden silver copper planet "
+             "coffee summer winter travel golden quiet clever brave "
+             "meadow island anchor harbor rocket button pepper orange "
+             "monkey jacket hammer velvet wonder").split()
+
+    def run(self, ctx, words=4, separator="-", **kw):
+        try:
+            n = max(3, min(8, int(words)))
+        except (TypeError, ValueError):
+            n = 4
+        sep = str(separator or "-")[:3]
+        phrase = sep.join(_sec.choice(self.WORDS) for _ in range(n))
+        return ToolResult.text(phrase)
+
+
+class _PwStrength(Tool):
+    name = "password_strength"
+    description = "Estimate a password's entropy and crack resistance."
+    params = (ToolParam("text", "string", "Password to check"),)
+
+    def run(self, ctx, text="", **kw):
+        pw = str(text or "")
+        if not pw:
+            return ToolResult.error("Give the password to check.")
+        classes = 0
+        if re.search(r"[a-z]", pw):
+            classes += 26
+        if re.search(r"[A-Z]", pw):
+            classes += 26
+        if re.search(r"[0-9]", pw):
+            classes += 10
+        if re.search(r"[^A-Za-z0-9]", pw):
+            classes += 24
+        if classes == 0:
+            return ToolResult.error("That has no usable characters.")
+        bits = len(pw) * _m.log2(classes)
+        rating = ("very weak" if bits < 28 else "weak" if bits < 36
+                  else "fair" if bits < 60 else "strong" if bits < 90
+                  else "excellent")
+        guesses = 2 ** bits / 2
+        seconds = guesses / 1e10          # 10 billion guesses/sec, offline
+        if seconds < 1:
+            time_txt = "instantly"
+        elif seconds < 3600:
+            time_txt = f"~{int(seconds)} s"
+        elif seconds < 86400 * 365:
+            time_txt = f"~{seconds / 3600:,.0f} h"
+        else:
+            time_txt = f"~{seconds / (86400 * 365):,.0f} years"
+        return ToolResult.text(
+            f"{bits:.0f} bits of entropy — {rating}.\n"
+            f"Offline brute force at 10 billion guesses/s: {time_txt}.")
+
+
+class PasswordsPlugin(Plugin):
+    id = "passwords"
+    name = "Passwords"
+    icon = ft.Icons.PASSWORD
+    description = ("Generate strong passwords and passphrases; estimate "
+                   "strength of existing ones.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_PwGen(), _PwPhrase(), _PwStrength()]
+
+
+# ================================================================ color plugin
+def _color_hex(v) -> Optional[tuple]:
+    """'#a1b2c3' | 'a1b2c3' | 'rgb(1,2,3)' → (r,g,b) or None."""
+    t = str(v or "").strip().lower().replace(" ", "")
+    m = re.match(r"^#?([0-9a-f]{6})$", t)
+    if m:
+        h = m.group(1)
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    m = re.match(r"^#?([0-9a-f]{3})$", t)
+    if m:
+        h = m.group(1)
+        return (int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16))
+    m = re.match(r"^rgb\(([0-9]{1,3}),([0-9]{1,3}),([0-9]{1,3})\)$", t)
+    if m:
+        rgb = tuple(int(x) for x in m.groups())
+        if all(0 <= x <= 255 for x in rgb):
+            return rgb
+    return None
+
+
+def _rgb_to_hsl(r, g, b):
+    r, g, b = r / 255, g / 255, b / 255
+    mx, mn = max(r, g, b), min(r, g, b)
+    l = (mx + mn) / 2
+    if mx == mn:
+        h = s = 0.0
+    else:
+        d = mx - mn
+        s = d / (2 - mx - mn) if l > .5 else d / (mx + mn)
+        if mx == r:
+            h = (g - b) / d + (6 if g < b else 0)
+        elif mx == g:
+            h = (b - r) / d + 2
+        else:
+            h = (r - g) / d + 4
+        h *= 60
+    return round(h), round(s * 100), round(l * 100)
+
+
+def _hsl_to_hex(h, s, l):
+    s, l = s / 100, l / 100
+    c = (1 - abs(2 * l - 1)) * s
+    hp = h / 60
+    x = c * (1 - abs(hp % 2 - 1))
+    r1, g1, b1 = [(c, x, 0), (x, c, 0), (0, c, x), (0, x, c), (x, 0, c), (c, 0, x)][int(hp) % 6]
+    m = l - c / 2
+    rgb = [round((v + m) * 255) for v in (r1, g1, b1)]
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+class _ColorInfo(Tool):
+    name = "color_info"
+    description = "Convert a color between hex, rgb and hsl."
+    params = (ToolParam("color", "string", "#4f46e5, 4f46e5 or rgb(79,70,229)"),)
+
+    def run(self, ctx, color="", **kw):
+        rgb = _color_hex(color)
+        if rgb is None:
+            return ToolResult.error("Couldn't read that color. Use hex "
+                                   "(#4f46e5) or rgb(79,70,229).")
+        h, s, l = _rgb_to_hsl(*rgb)
+        return ToolResult.text(
+            f"HEX #{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}\n"
+            f"RGB rgb({rgb[0]}, {rgb[1]}, {rgb[2]})\n"
+            f"HSL hsl({h}, {s}%, {l}%)")
+
+
+def _rel_lum(rgb):
+    def ch(c):
+        c = c / 255
+        return c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4
+    r, g, b = (ch(c) for c in rgb)
+    return .2126 * r + .7152 * g + .0722 * b
+
+
+class _ColorContrast(Tool):
+    name = "color_contrast"
+    description = ("WCAG contrast ratio of two colors, with AA/AAA "
+                   "verdicts (normal & large text).")
+    params = (ToolParam("foreground", "string", "Text color (hex or rgb)"),
+              ToolParam("background", "string", "Background color"))
+
+    def run(self, ctx, foreground="", background="", **kw):
+        fg, bg = _color_hex(foreground), _color_hex(background)
+        if fg is None or bg is None:
+            return ToolResult.error("Couldn't read both colors.")
+        l1, l2 = sorted([_rel_lum(fg), _rel_lum(bg)], reverse=True)
+        ratio = (l1 + .05) / (l2 + .05)
+        r = round(ratio, 2)
+        return ToolResult.text(
+            f"Contrast {r}:1\n"
+            f"AA normal text: {'PASS' if r >= 4.5 else 'fail'}\n"
+            f"AA large text: {'PASS' if r >= 3 else 'fail'}\n"
+            f"AAA normal text: {'PASS' if r >= 7 else 'fail'}", ratio=r)
+
+
+class _ColorPalette(Tool):
+    name = "color_palette"
+    description = ("Build a palette from a base color: complementary, "
+                   "analogous, triadic, tetradic or shades.")
+    params = (ToolParam("base_color", "string", "Hex or rgb color"),
+              ToolParam("kind", "string",
+                        "complementary | analogous | triadic | tetradic | shades",
+                        required=False))
+
+    def run(self, ctx, base_color="", kind="analogous", **kw):
+        rgb = _color_hex(base_color)
+        if rgb is None:
+            return ToolResult.error("Couldn't read that base color.")
+        h, s, l = _rgb_to_hsl(*rgb)
+        k = str(kind or "analogous").strip().lower()
+        if k == "complementary":
+            hs = [(h, s, l), ((h + 180) % 360, s, l)]
+        elif k == "triadic":
+            hs = [(h, s, l), ((h + 120) % 360, s, l), ((h + 240) % 360, s, l)]
+        elif k == "tetradic":
+            hs = [(h, s, l), ((h + 90) % 360, s, l),
+                  ((h + 180) % 360, s, l), ((h + 270) % 360, s, l)]
+        elif k == "shades":
+            hs = [(h, s, x) for x in (90, 75, 60, 45, 30, 18)]
+        elif k == "analogous":
+            hs = [((h + d) % 360, s, l) for d in (-30, -15, 0, 15, 30)]
+        else:
+            return ToolResult.error("kind must be complementary, analogous, "
+                                    "triadic, tetradic or shades.")
+        return ToolResult.text("\n".join(_hsl_to_hex(*x) for x in hs),
+                               colors=[_hsl_to_hex(*x) for x in hs])
+
+
+class ColorPlugin(Plugin):
+    id = "color"
+    name = "Colors"
+    icon = ft.Icons.PALETTE
+    description = ("Hex/rgb/hsl conversion, WCAG contrast checking and "
+                   "palette generation for designers.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_ColorInfo(), _ColorContrast(), _ColorPalette()]
+
+
+# ================================================================ notes plugin
+class _NoteAdd(Tool):
+    name = "note_add"
+    description = ("Save a persistent note (available in EVERY chat, "
+                   "unlike workspace files). Returns its id.")
+    params = (ToolParam("text", "string", "The note content"),
+              ToolParam("title", "string", "Short title", required=False))
+
+    def run(self, ctx, text="", title="", **kw):
+        t = str(text or "").strip()
+        if not t:
+            return ToolResult.error("The note is empty.")
+        notes = _pdata_load(ctx.app, "notes", [])
+        if not isinstance(notes, list):
+            notes = []
+        note = {"id": uuid.uuid4().hex[:6], "title": str(title or "")[:60],
+                "text": t[:4000], "ts": time.time()}
+        notes.append(note)
+        if not _pdata_save(ctx.app, "notes", notes):
+            return ToolResult.error("Couldn't save the note.")
+        return ToolResult.text(f"Saved note [{note['id']}] "
+                               f"{('— ' + note['title']) if note['title'] else ''}",
+                               id=note["id"])
+
+
+class _NoteList(Tool):
+    name = "note_list"
+    description = "List all saved notes (newest last)."
+
+    def run(self, ctx, **kw):
+        notes = _pdata_load(ctx.app, "notes", [])
+        if not isinstance(notes, list) or not notes:
+            return ToolResult.text("No notes saved yet.")
+        lines = [f"[{n.get('id')}] {n.get('title') or (n.get('text', '')[:50] + '…')}"
+                 for n in notes[-30:]]
+        return ToolResult.text("\n".join(lines))
+
+
+class _NoteSearch(Tool):
+    name = "note_search"
+    description = "Search notes by keyword."
+    params = (ToolParam("query", "string", "Keyword"),)
+
+    def run(self, ctx, query="", **kw):
+        q = str(query or "").strip().lower()
+        if not q:
+            return ToolResult.error("Give a keyword.")
+        notes = _pdata_load(ctx.app, "notes", [])
+        hits = [n for n in (notes if isinstance(notes, list) else [])
+                if q in str(n.get("title", "")).lower()
+                or q in str(n.get("text", "")).lower()]
+        if not hits:
+            return ToolResult.text(f"No notes match '{query}'.")
+        return ToolResult.text("\n\n".join(
+            f"[{n.get('id')}] {n.get('title', '')}\n{n.get('text', '')[:600]}"
+            for n in hits))
+
+
+class _NoteDelete(Tool):
+    name = "note_delete"
+    description = "Delete a saved note by its id."
+    danger = True
+    params = (ToolParam("id", "string", "Note id from note_list"),)
+
+    def run(self, ctx, id="", **kw):
+        notes = _pdata_load(ctx.app, "notes", [])
+        if not isinstance(notes, list):
+            notes = []
+        nid = str(id or "").strip().lower()
+        keep = [n for n in notes if str(n.get("id", "")).lower() != nid]
+        if len(keep) == len(notes):
+            return ToolResult.error(f"No note with id '{id}'.")
+        _pdata_save(ctx.app, "notes", keep)
+        return ToolResult.text(f"Deleted note [{nid}].")
+
+
+class NotesPlugin(Plugin):
+    id = "notes"
+    name = "Notes"
+    icon = ft.Icons.STICKY_NOTE_2
+    description = ("Persistent notes shared across all chats — save, list, "
+                   "search, delete.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_NoteAdd(), _NoteList(), _NoteSearch(), _NoteDelete()]
+
+
+# ================================================================ todos plugin
+class _TodoAdd(Tool):
+    name = "todo_add"
+    description = ("Add a to-do item (persistent, shared across chats). "
+                   "priority: low | normal | high.")
+    params = (ToolParam("text", "string", "What to do"),
+              ToolParam("priority", "string", "low | normal | high",
+                        required=False))
+
+    def run(self, ctx, text="", priority="normal", **kw):
+        t = str(text or "").strip()
+        if not t:
+            return ToolResult.error("The to-do is empty.")
+        pr = str(priority or "normal").strip().lower()
+        if pr not in ("low", "normal", "high"):
+            pr = "normal"
+        todos = _pdata_load(ctx.app, "todos", [])
+        if not isinstance(todos, list):
+            todos = []
+        item = {"id": uuid.uuid4().hex[:6], "text": t[:300], "done": False,
+                "priority": pr, "ts": time.time()}
+        todos.append(item)
+        if not _pdata_save(ctx.app, "todos", todos):
+            return ToolResult.error("Couldn't save the to-do.")
+        return ToolResult.text(f"Added [{item['id']}] ({pr}) {t}",
+                               id=item["id"])
+
+
+class _TodoList(Tool):
+    name = "todo_list"
+    description = "List to-do items. status: open | done | all (default open)."
+    params = (ToolParam("status", "string", "open | done | all",
+                        required=False),)
+
+    def run(self, ctx, status="open", **kw):
+        todos = _pdata_load(ctx.app, "todos", [])
+        if not isinstance(todos, list):
+            todos = []
+        st = str(status or "open").strip().lower()
+        if st not in ("open", "done", "all"):
+            st = "open"
+        rows = []
+        for t in todos:
+            if st == "open" and t.get("done"):
+                continue
+            if st == "done" and not t.get("done"):
+                continue
+            mark = "x" if t.get("done") else " "
+            rows.append(f"[{mark}] {t.get('id')} ({t.get('priority', 'normal')}) "
+                       f"{t.get('text', '')}")
+        if not rows:
+            return ToolResult.text(f"No {st} to-dos — nice!")
+        return ToolResult.text("\n".join(rows))
+
+
+class _TodoDone(Tool):
+    name = "todo_done"
+    description = "Mark a to-do done by id (or reopen it with done=false)."
+    params = (ToolParam("id", "string", "To-do id from todo_list"),
+              ToolParam("done", "boolean", "Mark done (default true)",
+                        required=False))
+
+    def run(self, ctx, id="", done=True, **kw):
+        todos = _pdata_load(ctx.app, "todos", [])
+        if not isinstance(todos, list):
+            todos = []
+        tid = str(id or "").strip().lower()
+        for t in todos:
+            if str(t.get("id", "")).lower() == tid:
+                t["done"] = bool(done)
+                _pdata_save(ctx.app, "todos", todos)
+                state = "done" if done else "reopened"
+                return ToolResult.text(f"To-do [{tid}] marked {state}.")
+        return ToolResult.error(f"No to-do with id '{id}'.")
+
+
+class _TodoRemove(Tool):
+    name = "todo_remove"
+    description = "Delete a to-do item permanently."
+    danger = True
+    params = (ToolParam("id", "string", "To-do id"),)
+
+    def run(self, ctx, id="", **kw):
+        todos = _pdata_load(ctx.app, "todos", [])
+        if not isinstance(todos, list):
+            todos = []
+        tid = str(id or "").strip().lower()
+        keep = [t for t in todos if str(t.get("id", "")).lower() != tid]
+        if len(keep) == len(todos):
+            return ToolResult.error(f"No to-do with id '{id}'.")
+        _pdata_save(ctx.app, "todos", keep)
+        return ToolResult.text(f"Removed to-do [{tid}].")
+
+
+class _TodoClear(Tool):
+    name = "todo_clear_done"
+    description = "Delete every finished to-do at once."
+    danger = True
+
+    def run(self, ctx, **kw):
+        todos = _pdata_load(ctx.app, "todos", [])
+        if not isinstance(todos, list):
+            todos = []
+        n = sum(1 for t in todos if t.get("done"))
+        if not n:
+            return ToolResult.text("Nothing to clear — no done to-dos.")
+        _pdata_save(ctx.app, "todos", [t for t in todos if not t.get("done")])
+        return ToolResult.text(f"Cleared {n} finished to-do{'s' if n != 1 else ''}.")
+
+
+class TodosPlugin(Plugin):
+    id = "todos"
+    name = "To-do list"
+    icon = ft.Icons.CHECKLIST
+    description = ("Persistent to-do items: add, list, finish, reopen, "
+                   "clear — shared across all chats.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_TodoAdd(), _TodoList(), _TodoDone(), _TodoRemove(), _TodoClear()]
+
+
+# ============================================================ reminders plugin
+class _RemAdd(Tool):
+    name = "reminder_add"
+    description = ("Schedule a reminder as a message the app sends to "
+                   "THIS chat. Accepts '18:00', 'tomorrow 09:00' as "
+                   "'2026-12-23 09:00', etc. Fires while the app is open "
+                   "and catches up on launch.")
+    params = (ToolParam("when", "string", "Date-time, e.g. 2026-12-23 09:00 or 18:30"),
+              ToolParam("text", "string", "What to remind"))
+
+    def run(self, ctx, when="", text="", **kw):
+        ep = _parse_dt(when)
+        if ep is None:
+            return ToolResult.error("Couldn't read that time. Use "
+                                    "2026-12-23 09:00 or 18:30.")
+        chat = getattr(ctx, "chat", None)
+        chat_id = getattr(chat, "id", "") if chat is not None else ""
+        if not chat_id:
+            return ToolResult.error("No current chat to deliver the "
+                                    "reminder to.")
+        sch = Schedule(id=uuid.uuid4().hex, chat_id=chat_id,
+                       message=f"⏰ Reminder: {str(text or '').strip()[:500]}",
+                       kind="once", at=ep)
+        try:
+            ctx.app.store.upsert_schedule(sch)
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Couldn't save the reminder: {ex}")
+        when_txt = _dt.datetime.fromtimestamp(ep).strftime("%Y-%m-%d %H:%M")
+        return ToolResult.text(f"Reminder set for {when_txt} in this chat.",
+                               at=ep)
+
+
+class _RemList(Tool):
+    name = "reminder_list"
+    description = "List upcoming reminders/schedules for this chat."
+
+    def run(self, ctx, **kw):
+        chat = getattr(ctx, "chat", None)
+        chat_id = getattr(chat, "id", "") if chat is not None else ""
+        try:
+            items = ctx.app.store.load_schedules()
+        except Exception:  # noqa: BLE001
+            items = []
+        rows = []
+        for s in items:
+            if not s.enabled or s.done:
+                continue
+            if s.chat_id != chat_id:
+                continue
+            when = _dt.datetime.fromtimestamp(s.next_run() or s.at)
+            rows.append(f"{s.id[:6]} — {when.strftime('%Y-%m-%d %H:%M')} — "
+                        f"{s.message[:70]}")
+        if not rows:
+            return ToolResult.text("No upcoming reminders in this chat.")
+        return ToolResult.text("\n".join(rows))
+
+
+class _RemRemove(Tool):
+    name = "reminder_remove"
+    description = "Delete a reminder by its id (first 6 chars shown in reminder_list)."
+    danger = True
+    params = (ToolParam("id", "string", "Reminder id"),)
+
+    def run(self, ctx, id="", **kw):
+        rid = str(id or "").strip().lower()
+        if not rid:
+            return ToolResult.error("Give the reminder id.")
+        try:
+            schedules = ctx.app.store.load_schedules()
+            match = [x for x in schedules if x.id.lower().startswith(rid)]
+            if not match:
+                return ToolResult.error(f"No reminder starts with '{id}'.")
+            ctx.app.store.delete_schedule(match[0].id)
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Couldn't remove: {ex}")
+        return ToolResult.text(f"Removed reminder {match[0].id[:6]}.")
+
+
+class RemindersPlugin(Plugin):
+    id = "reminders"
+    name = "Reminders"
+    icon = ft.Icons.ALARM
+    description = ("Timed reminders delivered as messages in this chat — "
+                   "powered by the app's scheduler (fires while the app "
+                   "is open, catches up on launch).")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_RemAdd(), _RemList(), _RemRemove()]
+
+
+# ============================================================= weather plugin
+class _WeatherNow(Tool):
+    name = "weather"
+    description = ("Current weather + today/tomorrow forecast for a city "
+                   "(free wttr.in service). e.g. weather in Isfahan.")
+    params = (ToolParam("location", "string", "City name"),)
+
+    def run(self, ctx, location="", **kw):
+        loc = urllib.parse.quote(str(location or "").strip())
+        if not loc:
+            return ToolResult.error("Which city?")
+        st, j = _http_json(f"https://wttr.in/{loc}?format=j1", timeout=15)
+        if st != 200 or not isinstance(j, dict) or "current_condition" not in j:
+            return ToolResult.error(f"Weather service said HTTP {st} — try "
+                                    "a bigger nearby city name in English.")
+        cur = (j.get("current_condition") or [{}])[0]
+        desc = ""
+        try:
+            desc = ((cur.get("weatherDesc") or [{}])[0].get("value") or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        area = ""
+        try:
+            area = ((j.get("nearest_area") or [{}])[0]
+                    .get("areaName", [{}])[0].get("value", ""))
+        except Exception:  # noqa: BLE001
+            pass
+        lines = [
+            f"{area or location} now: {cur.get('temp_C')}°C "
+            f"(feels {cur.get('FeelsLikeC')}°C), {desc}, humidity "
+            f"{cur.get('humidity')}%, wind {cur.get('windspeedKmph')} km/h"]
+        for i, day in enumerate((j.get("weather") or [])[:2]):
+            date_txt = day.get("date", "")
+            label = "Today" if i == 0 else "Tomorrow"
+            lines.append(f"{label} ({date_txt}): {day.get('mintempC')}–"
+                         f"{day.get('maxtempC')}°C, chance of rain "
+                         f"{max(int(x.get('chanceofrain', 0)) for x in day.get('hourly', [{'chanceofrain': '0'}]) if isinstance(x, dict))}%")
+        return ToolResult.text("\n".join(lines))
+
+
+class WeatherPlugin(Plugin):
+    id = "weather"
+    name = "Weather"
+    icon = ft.Icons.CLOUD
+    description = "Current conditions and 2-day forecast for any city."
+    version = "1.0.0"
+
+    def tools(self):
+        return [_WeatherNow()]
+
+
+# ================================================================ news plugin
+class _NewsSearch(Tool):
+    name = "news_search"
+    description = ("Latest news headlines for a topic (Google News RSS, "
+                   "free). Returns title, source, time and link per item.")
+    params = (ToolParam("query", "string", "Topic, e.g. AI or football"),
+              ToolParam("limit", "number", "Items 1-10 (default 5)",
+                        required=False))
+
+    def run(self, ctx, query="", limit=5, **kw):
+        import xml.etree.ElementTree as _ET
+        q = str(query or "").strip()
+        if not q:
+            return ToolResult.error("Which topic?")
+        try:
+            n = max(1, min(10, int(limit)))
+        except (TypeError, ValueError):
+            n = 5
+        url = ("https://news.google.com/rss/search?q="
+               + urllib.parse.quote(q) + "&hl=en-US&gl=US&ceid=US:en")
+        st, raw = _http_bytes(url, timeout=15)
+        if st != 200:
+            return ToolResult.error(f"News service said HTTP {st}.")
+        try:
+            root = _ET.fromstring(raw.decode("utf-8", "replace"))
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Couldn't parse the feed: {ex}")
+        items = []
+        for it in root.iter("item"):
+            title = (it.findtext("title") or "").strip()
+            link = (it.findtext("link") or "").strip()
+            when = (it.findtext("pubDate") or "").strip()
+            src = (it.findtext("source") or "").strip()
+            if title:
+                items.append(f"{title}\n  {src} · {when[:22]} · {link}")
+            if len(items) >= n:
+                break
+        if not items:
+            return ToolResult.text(f"No recent news for '{query}'.")
+        return ToolResult.text("\n\n".join(items))
+
+
+class NewsPlugin(Plugin):
+    id = "news"
+    name = "News"
+    icon = ft.Icons.NEWSPAPER
+    description = "Search the latest headlines on any topic (Google News RSS)."
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_NewsSearch()]
+
+
+# ============================================================ wikipedia plugin
+class _WikiSearch(Tool):
+    name = "wiki_search"
+    description = "Find Wikipedia articles matching a topic."
+    params = (ToolParam("query", "string", "Search words"),)
+
+    def run(self, ctx, query="", **kw):
+        q = str(query or "").strip()
+        if not q:
+            return ToolResult.error("Search for what?")
+        url = ("https://en.wikipedia.org/w/api.php?action=query&list=search"
+               "&srsearch=" + urllib.parse.quote(q) +
+               "&format=json&srlimit=8")
+        st, j = _http_json(url)
+        hits = (j.get("query", {}).get("search", [])
+                if isinstance(j, dict) else [])
+        if st != 200 or not hits:
+            return ToolResult.text(f"No Wikipedia results for '{query}'.")
+        return ToolResult.text("\n".join(
+            f"{h.get('title')} — https://en.wikipedia.org/wiki/"
+            + urllib.parse.quote(str(h.get("title", "")).replace(" ", "_"))
+            for h in hits))
+
+
+class _WikiSummary(Tool):
+    name = "wiki_summary"
+    description = ("Read the summary of a Wikipedia topic (first ~2 "
+                   "paragraphs). Use wiki_search first if unsure of the "
+                   "exact title.")
+    params = (ToolParam("topic", "string", "Article title"),)
+
+    def run(self, ctx, topic="", **kw):
+        t = str(topic or "").strip()
+        if not t:
+            return ToolResult.error("Which topic?")
+        url = ("https://en.wikipedia.org/api/rest_v1/page/summary/"
+               + urllib.parse.quote(t.replace(" ", "_")))
+        st, j = _http_json(url)
+        if st == 404 or not isinstance(j, dict) or j.get("type") == "https://mediawiki.org/wiki/HyperSwitch/errors/not_found":
+            return ToolResult.error(f"No Wikipedia article named '{t}'.")
+        if st != 200:
+            return ToolResult.error(f"Wikipedia said HTTP {st}.")
+        extract = str(j.get("extract") or "").strip()
+        if not extract:
+            return ToolResult.error(f"No summary for '{t}'.")
+        return ToolResult.text(extract[:1400], url=j.get("content_urls", {})
+                               .get("desktop", {}).get("page", ""))
+
+
+class WikipediaPlugin(Plugin):
+    id = "wikipedia"
+    name = "Wikipedia"
+    icon = ft.Icons.MENU_BOOK
+    description = "Search and read Wikipedia summaries."
+    version = "1.0.0"
+
+    def tools(self):
+        return [_WikiSearch(), _WikiSummary()]
+
+
+# ============================================================ dictionary plugin
+class _Define(Tool):
+    name = "define"
+    description = ("English word: phonetics, meanings, example and up to "
+                   "5 synonyms (Free Dictionary API).")
+    params = (ToolParam("word", "string", "English word"),)
+
+    def run(self, ctx, word="", **kw):
+        w = str(word or "").strip().lower()
+        if not w:
+            return ToolResult.error("Which word?")
+        st, j = _http_json("https://api.dictionaryapi.dev/api/v2/entries/en/"
+                           + urllib.parse.quote(w))
+        if st == 404 or not isinstance(j, list) or not j:
+            return ToolResult.error(f"'{word}' isn't in the dictionary "
+                                    "(English only).")
+        entry = j[0]
+        phon = (entry.get("phonetic") or
+                next((p.get("text") for p in entry.get("phonetics", [])
+                      if p.get("text")), ""))
+        out = [f"{entry.get('word', w)} {phon}".strip()]
+        syns = []
+        for mean in entry.get("meanings", [])[:3]:
+            pos = mean.get("partOfSpeech", "")
+            for d in mean.get("definitions", [])[:2]:
+                line = f"({pos}) {d.get('definition', '')}"
+                if d.get("example"):
+                    line += f" — \"{d['example']}\""
+                out.append(line)
+            for syn in mean.get("synonyms", [])[:5]:
+                syns.append(syn)
+        if syns:
+            out.append("Synonyms: " + ", ".join(list(dict.fromkeys(syns))[:8]))
+        return ToolResult.text("\n".join(out))
+
+
+class DictionaryPlugin(Plugin):
+    id = "dictionary"
+    name = "Dictionary"
+    icon = ft.Icons.SPELLCHECK
+    description = "English definitions, phonetics, examples and synonyms."
+    version = "1.0.0"
+
+    def tools(self):
+        return [_Define()]
+
+
+# ============================================================ translate plugin
+class _Translate(Tool):
+    name = "translate"
+    description = ("Translate text between languages (MyMemory, free). "
+                   "Language codes like en, fa, fr, de, es, ar, tr. "
+                   "e.g. translate 'good morning' from en to fa.")
+    params = (ToolParam("text", "string", "Text to translate"),
+              ToolParam("to", "string", "Target language code, e.g. fa"),
+              ToolParam("source", "string", "Source code (default en)",
+                        required=False))
+
+    def run(self, ctx, text="", to="", source="en", **kw):
+        t = str(text or "").strip()[:500]
+        src = str(source or "en").strip().lower() or "en"
+        dst = str(to or "").strip().lower()
+        if not t:
+            return ToolResult.error("What should I translate?")
+        if not dst:
+            return ToolResult.error("Target language code missing (fa, en, fr…).")
+        url = ("https://api.mymemory.translated.net/get?q="
+               + urllib.parse.quote(t) + f"&langpair={src}|{dst}")
+        st, j = _http_json(url, timeout=15)
+        if st != 200 or not isinstance(j, dict):
+            return ToolResult.error(f"Translator said HTTP {st}.")
+        data = j.get("responseData", {}) or {}
+        translated = str(data.get("translatedText") or "").strip()
+        if not translated or "MYMEMORY WARNING" in translated.upper():
+            return ToolResult.error(f"Couldn't translate to '{to}' — check "
+                                    "the language codes.")
+        return ToolResult.text(f"{src} → {dst}: {translated}")
+
+
+class TranslatePlugin(Plugin):
+    id = "translate"
+    name = "Translate"
+    icon = ft.Icons.TRANSLATE
+    description = "Translate text between ~30 languages (free MyMemory API)."
+    version = "1.0.0"
+
+    def tools(self):
+        return [_Translate()]
+
+
+# ============================================================ currency plugin
+class _CurConvert(Tool):
+    name = "currency_convert"
+    description = ("Convert money using live ECB rates (frankfurter.app): "
+                   "currency_convert 100 usd to eur.")
+    params = (ToolParam("amount", "string", "Amount"),
+              ToolParam("from_cur", "string", "3-letter code, e.g. USD"),
+              ToolParam("to_cur", "string", "3-letter code, e.g. EUR"))
+
+    def run(self, ctx, amount="", from_cur="", to_cur="", **kw):
+        v = _pnum(amount)
+        if v is None:
+            return ToolResult.error(f"'{amount}' is not a number.")
+        f = str(from_cur or "").strip().upper()
+        t = str(to_cur or "").strip().upper()
+        if len(f) != 3 or len(t) != 3:
+            return ToolResult.error("Use 3-letter codes: USD, EUR, IRR…")
+        st, j = _http_json("https://api.frankfurter.app/latest?amount="
+                           f"{v}&from={f}&to={t}")
+        if st != 200 or not isinstance(j, dict):
+            return ToolResult.error(f"Rate service said HTTP {st} — check "
+                                    "the currency codes.")
+        rate = (j.get("rates") or {}).get(t)
+        if rate is None:
+            return ToolResult.error(f"No rate for {f} → {t} (ECB covers "
+                                    "~30 major currencies).")
+        return ToolResult.text(f"{v:,.2f} {f} = {rate:,.2f} {t} "
+                               f"(ECB {j.get('date', '?')})", rate=rate)
+
+
+class _CurRates(Tool):
+    name = "currency_rates"
+    description = "Live rates of one base currency vs the majors (ECB)."
+    params = (ToolParam("base", "string", "3-letter code (default USD)",
+                        required=False),)
+
+    def run(self, ctx, base="USD", **kw):
+        b = str(base or "USD").strip().upper()
+        if len(b) != 3:
+            b = "USD"
+        st, j = _http_json(f"https://api.frankfurter.app/latest?from={b}")
+        if st != 200 or not isinstance(j, dict):
+            return ToolResult.error(f"Rate service said HTTP {st}.")
+        rates = j.get("rates") or {}
+        if not rates:
+            return ToolResult.error("No rates returned.")
+        lines = [f"1 {b} (ECB {j.get('date', '?')}):"] + [
+            f"  {k} {v:,.4f}" for k, v in sorted(rates.items())]
+        return ToolResult.text("\n".join(lines))
+
+
+class CurrencyPlugin(Plugin):
+    id = "currency"
+    name = "Currency"
+    icon = ft.Icons.ATTACH_MONEY
+    description = ("Live foreign-exchange conversion (ECB reference "
+                   "rates) — USD, EUR, GBP, JPY, CNY and ~30 majors.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_CurConvert(), _CurRates()]
+
+
+# =============================================================== crypto plugin
+_COIN_IDS = {"btc": "bitcoin", "eth": "ethereum", "sol": "solana",
+             "doge": "dogecoin", "xrp": "ripple", "ada": "cardano",
+             "bnb": "binancecoin", "ton": "the-open-network",
+             "usdt": "tether", "trx": "tron", "dot": "polkadot",
+             "ltc": "litecoin", "matic": "matic-network"}
+
+
+class _CryptoPrice(Tool):
+    name = "crypto_price"
+    description = ("Live crypto price + 24h change (CoinGecko). "
+                   "crypto_price btc in usd.")
+    params = (ToolParam("coin", "string", "Symbol or id, e.g. btc or bitcoin"),
+              ToolParam("currency", "string", "usd / eur / irrt…",
+                        required=False))
+
+    def run(self, ctx, coin="", currency="usd", **kw):
+        c = str(coin or "").strip().lower()
+        cur = str(currency or "usd").strip().lower() or "usd"
+        if not c:
+            return ToolResult.error("Which coin?")
+        cid = _COIN_IDS.get(c, c)
+        st, j = _http_json("https://api.coingecko.com/api/v3/simple/price"
+                           f"?ids={cid}&vs_currencies={cur}"
+                           "&include_24hr_change=true")
+        data = (j or {}).get(cid) if isinstance(j, dict) else None
+        if st != 200 or not data:
+            return ToolResult.error(f"No price for '{coin}' (HTTP {st}).")
+        price = data.get(cur)
+        chg = data.get(f"{cur}_24h_change")
+        if price is None:
+            return ToolResult.error(f"No {cur.upper()} price for {coin}.")
+        arrow = "↑" if (chg or 0) >= 0 else "↓"
+        return ToolResult.text(
+            f"{cid} ({coin}): {price:,.6f} {cur.upper()}  24h {arrow} "
+            f"{abs(chg or 0):.2f}%", price=price)
+
+
+class _CryptoTop(Tool):
+    name = "crypto_top"
+    description = "Top 10 coins by market cap with price and 24h change."
+
+    def run(self, ctx, **kw):
+        st, j = _http_json("https://api.coingecko.com/api/v3/coins/markets"
+                           "?vs_currency=usd&order=market_cap_desc&per_page=10"
+                           "&sparkline=false")
+        if st != 200 or not isinstance(j, list):
+            return ToolResult.error(f"CoinGecko said HTTP {st}.")
+        lines = []
+        for i, c in enumerate(j, 1):
+            arrow = "↑" if (c.get("price_change_percentage_24h") or 0) >= 0 else "↓"
+            lines.append(f"{i}. {c.get('name')} ({(c.get('symbol') or '').upper()}) "
+                         f"${c.get('current_price'):,.4f} 24h {arrow} "
+                         f"{abs(c.get('price_change_percentage_24h') or 0):.2f}%")
+        return ToolResult.text("\n".join(lines))
+
+
+class CryptoPlugin(Plugin):
+    id = "crypto"
+    name = "Crypto prices"
+    icon = ft.Icons.CURRENCY_BITCOIN
+    description = "Live crypto prices and the top-10 board (CoinGecko)."
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_CryptoPrice(), _CryptoTop()]
+
+
+# =================================================================== qr plugin
+class _QrMake(Tool):
+    name = "qr_make"
+    description = ("Generate a QR code PNG in this chat's workspace "
+                   "(links, wifi, text…). It appears in the Files sheet.")
+    params = (ToolParam("data", "string", "Content to encode"),
+              ToolParam("name", "string", "File name (default qr.png)",
+                        required=False),
+              ToolParam("size", "number", "Pixels 150-800 (default 300)",
+                        required=False))
+
+    def run(self, ctx, data="", name="qr.png", size=300, **kw):
+        d = str(data or "").strip()
+        if not d:
+            return ToolResult.error("What should the QR contain?")
+        nm = str(name or "qr.png").strip() or "qr.png"
+        if not nm.lower().endswith(".png"):
+            nm += ".png"
+        target = _ws_safe_path(ctx.ws_root, nm)
+        if target is None:
+            return ToolResult.error("That file name is not allowed.")
+        try:
+            sz = max(150, min(800, int(size)))
+        except (TypeError, ValueError):
+            sz = 300
+        url = ("https://api.qrserver.com/v1/create-qr-code/?size="
+               f"{sz}x{sz}&data=" + urllib.parse.quote(d, safe=""))
+        st, blob = _http_bytes(url, timeout=25)
+        if st != 200 or not blob or len(blob) < 100:
+            return ToolResult.error(f"QR service said HTTP {st}.")
+        if len(blob) > 1_500_000:
+            return ToolResult.error("QR image too large.")
+        try:
+            target.write_bytes(blob)
+        except OSError as ex:
+            return ToolResult.error(f"Couldn't save: {ex}")
+        return ToolResult.text(
+            f"QR saved to this chat's workspace as {target.name} "
+            f"({len(blob):,} B) — open it with the 📂 Files button.")
+
+
+class QrPlugin(Plugin):
+    id = "qr"
+    name = "QR codes"
+    icon = ft.Icons.QR_CODE_2
+    description = "Generate QR codes (saved as PNG in the chat workspace)."
+    version = "1.0.0"
+
+    def tools(self):
+        return [_QrMake()]
+
+
+# ================================================================== geo plugin
+class _Geocode(Tool):
+    name = "geocode"
+    description = ("Find a place's coordinates (OpenStreetMap). Returns "
+                   "the full address, lat/lon and a map link.")
+    params = (ToolParam("place", "string", "Address, city or landmark"),)
+
+    def run(self, ctx, place="", **kw):
+        q = str(place or "").strip()
+        if not q:
+            return ToolResult.error("Which place?")
+        st, j = _http_json("https://nominatim.openstreetmap.org/search?q="
+                           + urllib.parse.quote(q) + "&format=json&limit=1",
+                           headers={"Accept-Language": "en"})
+        if st != 200 or not isinstance(j, list):
+            return ToolResult.error(f"Geocoder said HTTP {st} — try a "
+                                    "clearer place name.")
+        if not j:
+            return ToolResult.error(f"Couldn't find '{place}'.")
+        hit = j[0]
+        lat, lon = hit.get("lat", ""), hit.get("lon", "")
+        link = (f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}"
+                f"#map=14/{lat}/{lon}")
+        return ToolResult.text(
+            f"{hit.get('display_name', q)}\n"
+            f"lat {lat}, lon {lon}\nMap: {link}",
+            lat=lat, lon=lon, link=link)
+
+
+class GeoPlugin(Plugin):
+    id = "geo"
+    name = "Maps & places"
+    icon = ft.Icons.MAP
+    description = ("Look up any place's coordinates and a map link "
+                   "(OpenStreetMap).")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_Geocode()]
+
+
+# ================================================================== http plugin
+class _HttpRequest(Tool):
+    name = "http_request"
+    description = ("Raw HTTP request to any URL (like a mini Postman): "
+                   "GET/POST/PUT/DELETE/PATCH. Non-GET methods need the "
+                   "user's OK. Returns status, content type and first "
+                   "2000 chars of the body.")
+    danger = True            # base rule; GET is downgraded at runtime
+    params = (ToolParam("url", "string", "Full http(s) URL"),
+              ToolParam("method", "string", "GET/POST/PUT/DELETE/PATCH",
+                        required=False),
+              ToolParam("body", "string", "Request body (JSON/text)",
+                        required=False),
+              ToolParam("headers_json", "string",
+                        'Headers as JSON, e.g. {"Authorization": "…"}',
+                        required=False))
+
+    def run(self, ctx, url="", method="GET", body="", headers_json="", **kw):
+        u = str(url or "").strip()
+        if not _ok_url(u):
+            return ToolResult.error("Only http(s) URLs are allowed.")
+        meth = str(method or "GET").strip().upper()
+        if meth not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"):
+            meth = "GET"
+        hdrs = {"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
+        if headers_json:
+            try:
+                extra = json.loads(headers_json)
+                if isinstance(extra, dict):
+                    hdrs.update({str(k): str(v) for k, v in extra.items()})
+            except ValueError:
+                return ToolResult.error("headers_json isn't valid JSON.")
+        data = body.encode("utf-8") if (body and meth != "GET") else None
+        if data is not None:
+            hdrs["Content-Type"] = hdrs.get("Content-Type",
+                                            "application/json")
+        req = urllib.request.Request(u, data=data, method=meth, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                raw = r.read(300_000)
+                ctype = r.headers.get("content-type", "?")
+                status = r.status
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read()[:300_000]
+            except Exception:  # noqa: BLE001
+                raw = b""
+            ctype = (e.headers or {}).get("content-type", "?")
+            status = e.code
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Request failed: {ex}")
+        text = raw.decode("utf-8", "replace")
+        return ToolResult.text(
+            f"HTTP {status} · {ctype}\n\n{text[:2000]}"
+            + ("\n…(truncated)" if len(text) > 2000 else ""),
+            status=status)
+
+
+class HttpPlugin(Plugin):
+    id = "http"
+    name = "HTTP tester"
+    icon = ft.Icons.LAN
+    description = ("Raw HTTP requests to any URL — status, headers, body. "
+                   "GET is safe; other methods ask first.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_HttpRequest()]
+
+
+# =============================================================== shorten plugin
+class _ShortenUrl(Tool):
+    name = "shorten_url"
+    description = "Shorten a long URL with is.gd (e.g. for sharing)."
+    params = (ToolParam("url", "string", "The long URL"),)
+
+    def run(self, ctx, url="", **kw):
+        u = str(url or "").strip()
+        if not u:
+            return ToolResult.error("Which URL?")
+        if not _ok_url(u):
+            if "." in u and " " not in u:
+                u = "https://" + u
+            else:
+                return ToolResult.error("That doesn't look like a URL.")
+        st, j = _http_json("https://is.gd/create.php?format=json&url="
+                           + urllib.parse.quote(u, safe=""))
+        short = (j or {}).get("shorturl") if isinstance(j, dict) else None
+        if st != 200 or not short:
+            return ToolResult.error(f"Shortener said HTTP {st}.")
+        return ToolResult.text(f"{u}\n→ {short}", short=short)
+
+
+class ShortenPlugin(Plugin):
+    id = "shorten"
+    name = "URL shortener"
+    icon = ft.Icons.LINK
+    description = "Turn long links into short is.gd links."
+    version = "1.0.0"
+
+    def tools(self):
+        return [_ShortenUrl()]
+
+
 # --------------------------------------------------------------- github plugin
 GH_API = "https://api.github.com"
 
@@ -2558,6 +4331,68 @@ class _DevNewChat(Tool):
             return ToolResult.error(f"Could not open a chat: {ex}")
 
 
+class _DevStorage(Tool):
+    name = "storage_stats"
+    description = ("What's stored in the app: chats, notes, to-dos, "
+                   "schedules and workspace files, with sizes.")
+    ui = True
+
+    def run(self, ctx, **kw):
+        app = ctx.app
+        store = getattr(app, "store", None)
+        if store is None:
+            return ToolResult.error("Store unavailable.")
+        try:
+            chats = len(store.list_chats())
+            notes = len(_pdata_load(app, "notes", []) or [])
+            todos = len(_pdata_load(app, "todos", []) or [])
+            sched = len([x for x in store.load_schedules()
+                         if x.enabled and not x.done])
+            ws_files = 0
+            ws_bytes = 0
+            if store.workspaces_dir.is_dir():
+                for p in store.workspaces_dir.rglob("*"):
+                    if p.is_file():
+                        ws_files += 1
+                        ws_bytes += p.stat().st_size
+            lines = [
+                f"Chats: {chats}",
+                f"Notes: {notes} · To-dos: {todos} · Active schedules: {sched}",
+                f"Workspace files: {ws_files} ({ws_bytes:,} B)",
+                f"App version: {APP_VERSION}"]
+            return ToolResult.text("@N@".join(lines))
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Couldn't read storage: {ex}")
+
+
+class _DevUsage(Tool):
+    name = "usage_stats"
+    description = ("This month's Groq usage: requests and tokens per "
+                   "model, and remaining rate-limit windows.")
+    ui = True
+
+    def run(self, ctx, **kw):
+        try:
+            allu = ctx.app.store.usage.load_all()
+        except Exception:  # noqa: BLE001
+            allu = {}
+        if not allu:
+            return ToolResult.text("No usage recorded yet.")
+        lines = []
+        for model, u in sorted(allu.items(),
+                               key=lambda kv: -kv[1].tokens_used):
+            lines.append(f"{model}: {u.requests_used} requests, "
+                         f"{u.tokens_used:,} tokens")
+            if u.limit_requests or u.limit_tokens:
+                left_r = (f"{u.remaining_requests}/{u.limit_requests} requests"
+                          if u.limit_requests else "")
+                left_t = (f"{u.remaining_tokens:,}/{u.limit_tokens:,} tokens"
+                          if u.limit_tokens else "")
+                sep = " · " if left_r and left_t else ""
+                lines.append(f"  window: {left_r}{sep}{left_t}")
+        return ToolResult.text("@N@".join(lines[:24]))
+
+
 class DevicePlugin(Plugin):
     id = "device"
     name = "Device & app control"
@@ -2569,7 +4404,7 @@ class DevicePlugin(Plugin):
 
     def tools(self):
         return [_DevOpenUrl(), _DevClipboard(), _DevNotify(), _DevVibrate(),
-                _DevSetTheme(), _DevNewChat()]
+                _DevSetTheme(), _DevNewChat(), _DevStorage(), _DevUsage()]
 
 
 # ------------------------------------------------------------------- manager
@@ -4462,22 +6297,36 @@ class ChatScreen:
                 pass
 
         def _preview(f: Path) -> None:
-            try:
-                content = f.read_text("utf-8", errors="replace")[:8000]
-            except OSError:
-                content = "(could not read the file)"
+            import base64 as _b64
+            if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+                try:
+                    b64 = _b64.b64encode(f.read_bytes()[:3_000_000]).decode("ascii")
+                    body_view = ft.Container(
+                        content=ft.Image(src_base64=b64,
+                                         fit=ft.ImageFit.CONTAIN,
+                                         expand=True),
+                        expand=True, alignment=ft.alignment.center)
+                except OSError:
+                    body_view = ft.Text("(could not read the image)")
+            else:
+                try:
+                    content = f.read_text("utf-8", errors="replace")[:8000]
+                except OSError:
+                    content = "(could not read the file)"
+                body_view = ft.Container(
+                    content=ft.Text(content or "(empty file)",
+                                    size=TS_BODY_MD, selectable=True,
+                                    font_family="monospace"),
+                    expand=True, padding=ft.Padding.all(8),
+                    bgcolor=(ft.Colors.SURFACE_CONTAINER if self.dark
+                             else ft.Colors.SURFACE_CONTAINER_LOWEST),
+                    border_radius=R_SM)
             dlg = ft.AlertDialog(
                 title=ft.Text(f.name, size=16, weight=ft.FontWeight.W_700),
                 content=ft.Container(
                     width=340, height=420,
                     content=ft.Column([
-                        ft.Container(content=ft.Text(
-                            content or "(empty file)", size=TS_BODY_MD,
-                            selectable=True, font_family="monospace"),
-                            expand=True, padding=ft.Padding.all(8),
-                            bgcolor=(ft.Colors.SURFACE_CONTAINER if self.dark
-                                     else ft.Colors.SURFACE_CONTAINER_LOWEST),
-                            border_radius=R_SM),
+                        body_view,
                     ], spacing=8, scroll=ft.ScrollMode.AUTO)),
                 actions=[
                     ft.TextButton(
@@ -6146,7 +7995,14 @@ class TakApp:
         # v1.6 plugin system: registry + builtins + user-dropped plugins
         self.plugins = PluginManager(self.store)
         for _p in (WorkspacePlugin(), WebPlugin(), GitHubPlugin(),
-                   GmailPlugin(), DevicePlugin()):
+                   GmailPlugin(), DevicePlugin(),
+                   TimePlugin(), MathPlugin(), TextPlugin(), RandomPlugin(),
+                   PasswordsPlugin(), ColorPlugin(), NotesPlugin(),
+                   TodosPlugin(), RemindersPlugin(), WeatherPlugin(),
+                   NewsPlugin(), WikipediaPlugin(), DictionaryPlugin(),
+                   TranslatePlugin(), CurrencyPlugin(), CryptoPlugin(),
+                   QrPlugin(), GeoPlugin(), HttpPlugin(),
+                   ShortenPlugin()):
             self.plugins.register(_p)
         try:
             self.plugins.load_external()
