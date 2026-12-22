@@ -88,3 +88,42 @@ empty-state suggestion chips, schedule-dialog weekday chips (centered content).
 preview 8→12, badges/chips → full pill, dialog fields 10→14, error outline
 1.25→1 hairline.
 **Check:** tests+smoke green; only radii on the scale remain (8/12/14/16/18/24/999).
+
+### C6 — Chat list: MD3 list-item anatomy (done)
+**Research:** MD3 list items — leading 40dp avatar, two-line content, end-aligned
+meta, 8dp separation; two-line tiles are 64-72dp tall.
+**Applied:** tile = avatar + (title + rel-time meta) / (preview + badges);
+`rel_time()` helper (now/5m/3h/2d/Dec 03); badges moved to the meta line.
+**Check:** tests+smoke green; tiles render 69px pitch at 412px (was 60).
+
+### C7 — Circular tonal avatars (done)
+**Research:** contacts-style deterministic avatar tints; WCAG-checked pairs.
+**Applied:** `_avatar_circle()` + `avatar_for()` — 6 tone pairs, stable per chat
+seed, 40dp in tiles (pinned chats show a pin icon), 36dp in the chat app bar.
+**Check:** avatar renders 40×40 (x38..77, tint math verified: 0.18×#F55036
+over surface = measured (60,36,37)); app bar shows "L" initial circle.
+
+### C8 — Message grouping + alignment (done)
+**Research:** messenger grouping — connected corners tighten (4-6dp), outer
+corners keep the tail radius; user column hugs the RIGHT edge.
+**Applied:** `group_pos` (single/first/middle/last) computed in rebuild();
+connected corners → R_GROUP=6 on the sender's edge; **bug fix**: short user
+bubbles were laid out in the left ¾ with the gutter on the right (measured
+against the shipped v1.2 screenshot: tint ended at x=296) — gutter now leads,
+user bubbles hug the right edge (measured x≤388).
+**Check:** tests+smoke green; DOM rects + pixel scan confirm right alignment.
+
+### C9 — Code cards (done)
+**Research:** code-block affordances — copy feedback at the code, height caps.
+**Applied:** copy button swaps to "Copied ✓" for 1.2s in place; language label
+uppercased with tracking; blocks >24 lines get a capped 460px internally
+scrollable view.
+**Check:** tests updated (PYTHON/JS labels), 48 pass; smoke green.
+
+### C10 — Composer affordances (done)
+**Research:** composer anatomy — quick actions left of input, budget counters.
+**Applied:** Templates icon button beside the composer (opens the existing
+sheet without the ⋮ menu); char counter "n / 12,000" appears past 80% of the
+cap; counter row under the input.
+**Check:** tests+smoke green; snapshot shows "Templates" + "Jump to latest"
++ composer row.

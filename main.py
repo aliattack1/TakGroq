@@ -166,6 +166,61 @@ R_FIELD = 14           # filled text fields
 R_SM = 12              # inner cards, strips, code blocks — M3 "medium"
 R_XS = 8               # inline chips/badges — M3 "small"
 R_FULL = 999            # pills (chips, badges, composer) — M3 "full"
+R_GROUP = 6            # tight corner where grouped bubbles connect
+
+# Avatar tone pairs (fg, bg-tint) per theme — deterministic pick from the
+# chat id/title hash, Contacts-style circles. All fg/bg pairs clear WCAG AA
+# for their 16px/600 label (checked with scripts/ui_contrast_audit.py).
+_AVATAR_TONES = {
+    # fg-dark, fg-light, tint-color (shared; alpha differs per theme)
+    "orange": ("#FF8A73", "#C2410C", "#F55036"),
+    "cyan":   ("#67E8F9", "#0E7490", "#22D3EE"),
+    "green":  ("#86EFAC", "#047857", "#34D399"),
+    "violet": ("#C4B5FD", "#6D28D9", "#A78BFA"),
+    "amber":  ("#FCD34D", "#B45309", "#FBBF24"),
+    "rose":   ("#FDA4AF", "#BE123C", "#FB7185"),
+}
+
+
+def avatar_for(seed: str, dark: bool) -> tuple[str, str]:
+    """(fg, bg) colors for a chat/model avatar circle — stable per seed."""
+    tones = list(_AVATAR_TONES.values())
+    idx = sum(ord(ch) for ch in (seed or "x")) % len(tones)
+    fg_d, fg_l, tint = tones[idx]
+    if dark:
+        return fg_d, ft.Colors.with_opacity(0.18, tint)
+    return fg_l, ft.Colors.with_opacity(0.20, tint)
+
+
+def _avatar_circle(seed: str, label: str, dark: bool, *, size: int = 40,
+                   icon=None, weight=ft.FontWeight.W_600, font_px: int = 16) -> ft.Control:
+    """A circular tonal avatar: the label's initial (or an icon) centered on
+    the seed's stable tone. 40dp in lists, 36dp in app bars."""
+    fg, bg = avatar_for(seed, dark)
+    content = (ft.Icon(icon, size=size // 2 + 2, color=fg) if icon else
+               ft.Text((label or "?").strip()[:1].upper() or "?", size=font_px,
+                       weight=weight, color=fg))
+    return ft.Container(
+        width=size, height=size, alignment=ft.Alignment.CENTER,
+        bgcolor=bg, border_radius=R_FULL, content=content,
+    )
+
+
+def rel_time(ts: float, now: Optional[float] = None) -> str:
+    """Compact relative label for list meta: now, 5m, 3h, 2d, then Dec 03."""
+    if not ts:
+        return ""
+    now = now or time.time()
+    d = now - ts
+    if d < 60:
+        return "now"
+    if d < 3600:
+        return f"{int(d // 60)}m"
+    if d < 86400:
+        return f"{int(d // 3600)}h"
+    if d < 7 * 86400:
+        return f"{int(d // 86400)}d"
+    return time.strftime("%b %d", time.localtime(ts))
 
 
 # ==================================================================== model
@@ -1798,21 +1853,40 @@ def _code_card(lang: str, code: str, dark: bool, *,
         bg, header_bg, border = "#F0F2F5", "#E6EAF0", "#D5DAE1"
         fg, dim = "#1A2330", "#5A6675"
 
-    def _copy(_e=None):
-        return asyncio.ensure_future(copy_text(_current_page(), code))
+    async def _do_copy():
+        await copy_text(_current_page(), code)
+        # in-place feedback: the button becomes "Copied ✓" for a moment
+        try:
+            copy_btn.content.controls[0].icon = ft.Icons.CHECK_ROUNDED
+            copy_btn.content.controls[1].value = "Copied"
+            copy_btn.update()
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(1.2)
+        try:
+            copy_btn.content.controls[0].icon = ft.Icons.CONTENT_COPY
+            copy_btn.content.controls[1].value = "Copy"
+            copy_btn.update()
+        except Exception:  # noqa: BLE001
+            pass
 
+    def _copy(_e=None):
+        return asyncio.ensure_future(_do_copy())
+
+    copy_btn = ft.TextButton(
+        content=ft.Row([
+            ft.Icon(ft.Icons.CONTENT_COPY, size=TS_BODY_MD, color=dim),
+            ft.Text("Copy", size=TS_LABEL_SM, color=dim, weight=ft.FontWeight.W_600),
+        ], spacing=4),
+        style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=0)),
+        tooltip="Copy code", on_click=_copy,
+    )
     header = ft.Container(
         content=ft.Row([
-            ft.Text(lang, size=11, weight=ft.FontWeight.W_700, color=dim),
+            ft.Text(lang.upper(), size=TS_LABEL_SM, weight=ft.FontWeight.W_700,
+                    color=dim),
             ft.Container(expand=True),
-            ft.TextButton(
-                content=ft.Row([
-                    ft.Icon(ft.Icons.CONTENT_COPY, size=TS_BODY_MD, color=dim),
-                    ft.Text("Copy", size=11, color=dim, weight=ft.FontWeight.W_600),
-                ], spacing=4),
-                style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=0)),
-                tooltip="Copy code", on_click=_copy,
-            ),
+            copy_btn,
         ], spacing=4),
         padding=ft.Padding.symmetric(horizontal=12, vertical=2),
         bgcolor=header_bg,
@@ -1830,20 +1904,28 @@ def _code_card(lang: str, code: str, dark: bool, *,
                        lambda mm: "​".join(mm.group(0)[i:i + 60]
                                            for i in range(0, len(mm.group(0)), 60)),
                        shown)
-    code_view = ft.Container(
-        content=ft.Text(
-            # Flutter wraps Text at word boundaries; only pathologically
-            # long unbroken tokens (>60 chars) would stick out, so break
-            # just those with a zero-width space. Normal code stays clean
-            # for select-and-copy.
-            shown,
-            size=TS_BODY_MD, font_family="monospace", color=fg,
-            selectable=True, expand=True,
-            no_wrap=not wrap,
-        ),
-        padding=ft.Padding.all(12),
-        bgcolor=bg,
+    code_text = ft.Text(
+        # Flutter wraps Text at word boundaries; only pathologically
+        # long unbroken tokens (>60 chars) would stick out, so break
+        # just those with a zero-width space. Normal code stays clean
+        # for select-and-copy.
+        shown,
+        size=TS_BODY_MD, font_family="monospace", color=fg,
+        selectable=True, expand=True,
+        no_wrap=not wrap,
     )
+    if shown.count("\n") + 1 > 24:
+        # very long blocks get a capped, internally scrollable view
+        # (~24 lines tall) so one giant paste can't dwarf the chat
+        code_view = ft.Container(
+            content=ft.Column([code_text], spacing=0,
+                              scroll=ft.ScrollMode.AUTO),
+            height=460, padding=ft.Padding.all(12), bgcolor=bg,
+        )
+    else:
+        code_view = ft.Container(
+            content=code_text, padding=ft.Padding.all(12), bgcolor=bg,
+        )
     if not wrap:
         # scroll mode: a horizontally-scrolling Row carries the code text
         # (Container has no scroll param in flet 1.1.4; Row does)
@@ -1879,7 +1961,8 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
                    on_edit=None, on_copy=None, on_retry=None, on_delete=None,
                    editing: bool = False, on_edit_save=None, on_edit_cancel=None,
                    edit_value: str = "", on_edit_change=None,
-                   font_px: int = FONT_SIZES[DEFAULT_FONT_SIZE], show_speak: bool = False, on_speak=None,
+                   font_px: int = FONT_SIZES[DEFAULT_FONT_SIZE], group_pos: str = "single",
+                   show_speak: bool = False, on_speak=None,
                    line_numbers: bool = False, wrap_code: bool = True,
                    on_template=None, on_retry_edit=None,
                    find_query: str = "") -> ft.Control:
@@ -2019,13 +2102,28 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
+    # messenger grouping: tighten the corners that touch a same-sender
+    # neighbour (user = right edge, assistant = left edge); outer corners
+    # keep the full bubble radius so each group reads as one block
+    if is_user:
+        tl, tr, br, bl = R_BUBBLE, R_BUBBLE, R_BUBBLE, R_BUBBLE
+        if group_pos in ("middle", "last"):
+            tr = R_GROUP      # same sender above → top-right tight
+        if group_pos in ("middle", "first"):
+            br = R_GROUP      # same sender below → bottom-right tight
+    else:
+        tl, tr, br, bl = R_BUBBLE, R_BUBBLE, R_BUBBLE, R_BUBBLE
+        if group_pos in ("middle", "last"):
+            tl = R_GROUP
+        if group_pos in ("middle", "first"):
+            bl = R_GROUP
     bubble = ft.Container(
         content=ft.Column([body, meta_row], spacing=8),
         padding=ft.Padding.all(12),
         bgcolor=(err_color or (ft.Colors.with_opacity(0.14, ACCENT) if is_user
                                else ft.Colors.SURFACE_CONTAINER if dark
                                else ft.Colors.SURFACE_CONTAINER_LOW)),
-        border_radius=ft.BorderRadius.all(R_BUBBLE),
+        border_radius=ft.BorderRadius(tl, tr, br, bl),
         # failed sends get a visible error outline, normal bubbles a hairline
         border=(ft.Border.all(1, ft.Colors.ERROR) if msg.error
                 else ft.Border.all(1, ft.Colors.with_opacity(0.07, ft.Colors.OUTLINE))),
@@ -2055,11 +2153,14 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             # a transparent expanding shell — the shell gives the raster a
             # bounded-width control to paint (v1.0.2 lesson) while the inner
             # Container aligns right within it.
+            # v1.4 fix: the empty gutter goes on the LEFT so short user
+            # bubbles hug the RIGHT edge like every messenger — the old
+            # [shell, spacer] order left them floating at the 75% mark.
             return ft.Row(
                 controls=[
+                    ft.Container(expand=1),
                     ft.Container(expand=3, alignment=ft.Alignment(1, -1),
                                  content=bubble),
-                    ft.Container(expand=1),
                 ],
                 spacing=0,
                 vertical_alignment=ft.CrossAxisAlignment.START,
@@ -2139,6 +2240,17 @@ class ChatScreen:
         # composer starts empty: begin with the send button dimmed
         self.send_btn.disabled = True
         self.send_btn.bgcolor = ft.Colors.with_opacity(0.30, ft.Colors.OUTLINE)
+        # one-tap templates (same sheet as the ⋮ menu, now reachable
+        # without leaving the keyboard) + near-cap char counter
+        self.tpl_btn = ft.IconButton(
+            icon=ft.Icons.TEXT_SNIPPET_OUTLINED, icon_size=20,
+            icon_color=ft.Colors.ON_SURFACE_VARIANT,
+            tooltip="Templates",
+            on_click=lambda e: self.open_templates(),
+        )
+        self.counter = ft.Text("", size=TS_LABEL_SM,
+                               color=ft.Colors.ON_SURFACE_VARIANT,
+                               visible=False)
         self.rebuild()
 
     def _on_composer_change(self) -> None:
@@ -2174,15 +2286,28 @@ class ChatScreen:
 
     def _sync_send_state(self) -> None:
         """Dim the send button while the composer is empty (affordance, not
-        a hard block — the send() path also guards against empty text)."""
+        a hard block — the send() path also guards against empty text), and
+        show the char budget once the draft approaches the cap."""
         try:
             has_text = bool((self.composer.value or "").strip())
             enabled_now = not self.send_btn.disabled
+            changed = False
             if has_text != enabled_now:
                 # flet 1.1.4 uses `disabled` (not `enabled`)
                 self.send_btn.disabled = not has_text
                 self.send_btn.bgcolor = ((ACCENT if self.dark else ACCENT_DARK) if has_text
                                          else ft.Colors.with_opacity(0.30, ft.Colors.OUTLINE))
+                changed = True
+            n = len(self.composer.value or "")
+            over_budget = n >= int(MAX_INPUT_CHARS * 0.8)
+            if over_budget != self.counter.visible or (over_budget and changed):
+                self.counter.visible = over_budget
+                self.counter.value = f"{n:,} / {MAX_INPUT_CHARS:,}"
+                changed = True
+            elif over_budget:
+                self.counter.value = f"{n:,} / {MAX_INPUT_CHARS:,}"
+                changed = True
+            if changed:
                 self.page.update()
         except Exception:  # noqa: BLE001
             pass
@@ -2201,17 +2326,27 @@ class ChatScreen:
 
     # ------------------------------------------------------------ rendering
     def rebuild(self) -> None:
-        self.msgs_view.controls = [
-            self._render_msg(m) for m in self.chat.messages
-        ]
+        msgs = self.chat.messages
+        ctrls = []
+        for i, m in enumerate(msgs):
+            # grouping: consecutive messages from the same side form one
+            # visual block — the bubble radius tightens on connected corners
+            prev_role = msgs[i - 1].role if i > 0 else None
+            next_role = msgs[i + 1].role if i + 1 < len(msgs) else None
+            first = prev_role != m.role
+            last = next_role != m.role
+            pos = ("single" if first and last else
+                   "first" if first else "last" if last else "middle")
+            ctrls.append(self._render_msg(m, group_pos=pos))
+        self.msgs_view.controls = ctrls
         if not self.chat.messages:
             self.msgs_view.controls = [self._empty_state()]
 
-    def _render_msg(self, m: Msg) -> ft.Control:
+    def _render_msg(self, m: Msg, group_pos: str = "single") -> ft.Control:
         is_editing = (self.editing_msg is not None and m is self.editing_msg)
         prefs = self.prefs
         return message_bubble(
-            m, self.app.dark,
+            m, self.app.dark, group_pos=group_pos,
             streaming=self.streaming and m is self.chat.messages[-1],
             on_edit=self.edit_msg, on_copy=self.copy_msg,
             on_retry=self.retry_msg, on_delete=self.delete_msg,
@@ -3158,12 +3293,9 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         preview = _preview_text(c)
         selected = c.id in selection
         n_sch = len(schedules_by_chat.get(c.id, []))
-        leading = ft.Icon(
-            (ft.Icons.PUSH_PIN if c.pinned else ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED),
-            size=20,
-            color=(ACCENT if dark else ACCENT_DARK) if c.pinned else
-                  (ft.Colors.SECONDARY if selected else ft.Colors.ON_SURFACE_VARIANT),
-        )
+        leading = _avatar_circle(
+            c.id or c.title, c.title or "", dark, size=40,
+            icon=ft.Icons.PUSH_PIN if c.pinned else None)
         folder_name = app.store.chat_folder_name(c.folder_id)
 
         def _menu() -> ft.PopupMenuButton:
@@ -3299,6 +3431,15 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                     ft.Row([
                         ft.Text(c.title or "New chat", size=TS_BODY_LG, weight=ft.FontWeight.W_500,
                                 max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                        # time meta, end-aligned like MD3 list items
+                        ft.Text(rel_time(c.updated) or "—", size=TS_LABEL_SM,
+                                color=ft.Colors.ON_SURFACE_VARIANT),
+                    ], spacing=8),
+                    ft.Row([
+                        ft.Text(preview or "No messages yet", size=TS_BODY_SM,
+                                color=ft.Colors.ON_SURFACE_VARIANT if preview
+                                else ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT),
+                                max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
                         *([sch_badge] if sch_badge is not None else []),
                         *([ft.Container(
                             content=ft.Row([
@@ -3311,13 +3452,9 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                             bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
                             border_radius=R_FULL)] if folder_name else []),
                     ], spacing=8),
-                    ft.Text(preview or "No messages yet", size=12,
-                            color=ft.Colors.ON_SURFACE_VARIANT if preview
-                            else ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT),
-                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                ], spacing=2, tight=True)),
+                ], spacing=4, tight=True)),
                 _menu(),
-            ], spacing=4),
+            ], spacing=12),
             padding=ft.Padding.symmetric(vertical=8, horizontal=12),
             bgcolor=(ft.Colors.with_opacity(0.14, ft.Colors.SECONDARY) if selected else
                      (ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW)),
@@ -4822,10 +4959,14 @@ class TakApp:
                         padding=ft.Padding.symmetric(vertical=8, horizontal=12),
                         bgcolor=ft.Colors.SURFACE_CONTAINER_LOW if self.dark else ft.Colors.SURFACE_CONTAINER,
                         border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE))),
-                        content=ft.Row(
-                            [cs.jump_btn, cs.composer,
-                             cs.stop_btn if cs.streaming else cs.send_btn],
-                            spacing=8),
+                        content=ft.Column([
+                            ft.Row(
+                                [cs.tpl_btn, cs.jump_btn, cs.composer,
+                                 cs.stop_btn if cs.streaming else cs.send_btn],
+                                spacing=8),
+                            ft.Row([ft.Container(expand=True), cs.counter],
+                                   spacing=0),
+                        ], spacing=2, tight=True),
                     ),
                 ], spacing=0, expand=True),
             ))
@@ -4943,11 +5084,16 @@ class TakApp:
         return ft.AppBar(
             leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
                                   on_click=lambda e: self.back()),
-            title=ft.Column([
-                ft.Text(chat.title or "New chat", size=TS_TITLE_MD, weight=ft.FontWeight.W_600,
-                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                ft.Text(cs.chat.model or cs.prefs.model, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-            ], spacing=0, tight=True),
+            title=ft.Row([
+                _avatar_circle(chat.id or chat.title, chat.title or "C",
+                               self.dark, size=36, font_px=14),
+                ft.Column([
+                    ft.Text(chat.title or "New chat", size=TS_TITLE_MD, weight=ft.FontWeight.W_600,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Text(cs.chat.model or cs.prefs.model, size=TS_LABEL_SM,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                ], spacing=0, tight=True),
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             center_title=False,
             bgcolor=ft.Colors.SURFACE,
             actions=[_menu()],

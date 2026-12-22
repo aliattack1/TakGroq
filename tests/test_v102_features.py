@@ -307,8 +307,9 @@ def test_code_copy_chip_present():
 
     texts = []
     collect_texts(b, texts)
-    # language labels appear in the card headers
-    assert "python" in texts and "js" in texts
+    # language labels appear in the card headers (uppercase since the
+    # v1.4 code-card polish)
+    assert "PYTHON" in texts and "JS" in texts
     # code text itself is rendered in the cards
     assert "print(1)" in texts and "let a=1" in texts
     # the old end-of-bubble chips are gone
