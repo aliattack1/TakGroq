@@ -1593,9 +1593,19 @@ def _current_page() -> "ft.Page":
 _PAGE_REF: list = [None]   # set by TakApp.__init__ (module-level singleton)
 
 def toast(page: ft.Page, msg: str, error: bool = False) -> None:
+    """MD3 snackbar: icon + inverse-surface color, floating behavior, ~3s."""
+    icon = ft.Icons.ERROR_OUTLINE_ROUNDED if error else ft.Icons.CHECK_CIRCLE_ROUNDED
+    fg = ft.Colors.ON_ERROR_CONTAINER if error else ft.Colors.ON_INVERSE_SURFACE
     page.show_dialog(ft.SnackBar(
-        content=ft.Text(msg),
-        bgcolor=ft.Colors.ERROR_CONTAINER if error else None,
+        content=ft.Row([
+            ft.Icon(icon, size=16, color=fg),
+            ft.Text(msg, size=TS_BODY_MD, color=fg, expand=True),
+        ], spacing=8, tight=True),
+        bgcolor=ft.Colors.ERROR_CONTAINER if error else ft.Colors.INVERSE_SURFACE,
+        behavior=ft.SnackBarBehavior.FLOATING,
+        duration=3000,
+        margin=12,
+        shape=ft.RoundedRectangleBorder(radius=R_SM),
     ))
 
 
@@ -1732,6 +1742,38 @@ async def myket_intent(page: ft.Page, intent_uri: str, web_url: str) -> bool:
     return await open_url(page, web_url)
 
 
+def _empty_state(icon, title: str, hint: str, *, dark: bool,
+                 cta: str = "", on_cta=None, cta_icon=None) -> ft.Control:
+    """Consistent empty-state pattern: icon in a tonal circle, title, hint,
+    optional CTA. Used by every list surface (chats, search, schedules,
+    templates, chat)."""
+    kids: list[ft.Control] = [
+        ft.Container(
+            width=96, height=96, alignment=ft.Alignment.CENTER,
+            bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE),
+            border_radius=R_FULL,
+            content=ft.Icon(icon, size=44, color=ft.Colors.ON_SURFACE_VARIANT),
+        ),
+        ft.Text(title, size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
+        ft.Text(hint, size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT,
+                text_align=ft.TextAlign.CENTER),
+    ]
+    if cta:
+        kids.append(ft.Container(height=8))
+        kids.append(ft.FilledButton(
+            content=ft.Text(cta, weight=ft.FontWeight.W_600),
+            icon=cta_icon or ft.Icons.ADD,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+            on_click=lambda e: on_cta() if on_cta else None,
+        ))
+    return ft.Container(
+        alignment=ft.Alignment.CENTER,
+        padding=ft.Padding.only(top=64),
+        content=ft.Column(kids, horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                          spacing=8, tight=True),
+    )
+
+
 # ================================================================== dialogs
 def confirm_dialog(page: ft.Page, title: str, body: str, *,
                    on_yes=None, yes_text: str = "Delete", danger: bool = True) -> None:
@@ -1776,7 +1818,8 @@ def prompt_dialog(page: ft.Page, title: str, *, label: str = "", value: str = ""
 
     dlg = ft.AlertDialog(
         modal=True,
-        title=ft.Text(title, weight=ft.FontWeight.W_600),
+        title=ft.Row([ft.Icon(ft.Icons.EDIT_NOTE, color=ACCENT, size=22),
+                      ft.Text(title, weight=ft.FontWeight.W_600)], spacing=8),
         # responsive width: fixed 320px + Material dialog insets overflows
         # screens narrower than ~400px (Flutter striped banner). expand=True
         # makes the field take whatever width the dialog gets on a phone.
@@ -2405,7 +2448,13 @@ class ChatScreen:
             alignment=ft.Alignment.CENTER,
             padding=ft.Padding.only(top=80),
             content=ft.Column([
-                ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, size=56, color=ft.Colors.OUTLINE),
+                ft.Container(  # icon in a tonal circle — matches list empty states
+                    width=96, height=96, alignment=ft.Alignment.CENTER,
+                    bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE),
+                    border_radius=R_FULL,
+                    content=ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, size=44,
+                                    color=ft.Colors.ON_SURFACE_VARIANT),
+                ),
                 ft.Text("Ask me anything", size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
                 ft.Text("Powered by Groq's fastest models.", size=TS_BODY_MD,
                         color=ft.Colors.ON_SURFACE_VARIANT),
@@ -2486,19 +2535,10 @@ class ChatScreen:
                 padding=ft.Padding.symmetric(horizontal=12, vertical=4),
             ))
         if not rows:
-            rows = [ft.Container(
-                padding=ft.Padding.all(20),
-                alignment=ft.Alignment.CENTER,
-                content=ft.Column([
-                    ft.Icon(ft.Icons.TEXT_SNIPPET, size=40, color=ft.Colors.OUTLINE),
-                    ft.Text("No templates yet", size=TS_TITLE_MD,
-                            weight=ft.FontWeight.W_600),
-                    ft.Text("Save one from a message's ⋮ menu → Save as template",
-                            size=12, color=ft.Colors.ON_SURFACE_VARIANT,
-                            text_align=ft.TextAlign.CENTER),
-                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                   spacing=8, tight=True),
-            )]
+            rows = [_empty_state(
+                ft.Icons.TEXT_SNIPPET, "No templates yet",
+                "Save one from a message's ⋮ menu → Save as template",
+                dark=dark)]
         sheet = ft.BottomSheet(
             content=ft.Container(
                 padding=ft.Padding.symmetric(vertical=8, horizontal=8),
@@ -2994,7 +3034,7 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
                 ft.Row([
                     ft.Icon(ft.Icons.SCHEDULE_SEND if not sch.done
                             else ft.Icons.CHECK_CIRCLE,
-                            size=TS_TITLE_LG, color=accent),
+                            size=20, color=accent),
                     ft.Column([
                         ft.Text(fmt_when_label(sch), size=TS_BODY_MD,
                                 weight=ft.FontWeight.W_700),
@@ -3029,20 +3069,12 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
 
     cards = [_card(s) for s in schedules]
     if not cards:
-        cards = [ft.Container(
-            padding=ft.Padding.symmetric(vertical=40, horizontal=20),
-            alignment=ft.Alignment.CENTER,
-            content=ft.Column([
-                ft.Icon(ft.Icons.SCHEDULE_SEND, size=52, color=ft.Colors.OUTLINE),
-                ft.Text("No scheduled messages", size=TS_TITLE_LG,
-                        weight=ft.FontWeight.W_600),
-                ft.Text("Open a chat → ⋮ → Schedule message…, or send a message "
-                        "while the AI is replying to queue it.",
-                        size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT,
-                        text_align=ft.TextAlign.CENTER),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-               spacing=8, tight=True),
-        )]
+        cards = [_empty_state(
+            ft.Icons.SCHEDULE_SEND, "No scheduled messages",
+            "Open a chat → ⋮ → Schedule message…, or send a message "
+            "while the AI is replying to queue it.", dark=dark,
+            cta="New schedule",
+            on_cta=lambda: asyncio.ensure_future(app.show_schedule_dialog()))]
 
     appbar = ft.AppBar(
         title=ft.Text("Scheduled messages", weight=ft.FontWeight.W_700, size=TS_TITLE_LG),
@@ -3229,7 +3261,8 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             content=ft.Text(f"{n} chat(s) in this folder.", size=TS_BODY_MD,
                             color=ft.Colors.ON_SURFACE_VARIANT),
             actions=[
-                ft.TextButton(content=ft.Text("Delete"), on_click=lambda e: _delete()),
+                ft.TextButton(content=ft.Text("Delete", color=ft.Colors.ERROR),
+                              on_click=lambda e: _delete()),
                 ft.TextButton(content=ft.Text("Rename"), on_click=lambda e: _rename()),
                 ft.FilledButton(content=ft.Text("Close"),
                                 on_click=lambda e: page.pop_dialog()),
@@ -3516,19 +3549,11 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         empty_title = f"\"{folder_name}\" is empty" if folder_name else "No chats yet"
         empty_hint = ("Move chats here with ⋮ → Move to folder, or start a new one."
                       if folder_name else "Start one — it stays on your phone.")
-        list_ctrl.controls = [ft.Container(
-            # NO expand=True — inside a ListView (unbounded height); expand
-            # breaks Flutter layout (gray squares). Fixed height + padding.
-            alignment=ft.Alignment.CENTER,
-            padding=ft.Padding.only(top=96),
-            content=ft.Column([
-                ft.Icon(ft.Icons.FOLDER_OPEN if folder_name else ft.Icons.HISTORY,
-                        size=52, color=ft.Colors.OUTLINE),
-                ft.Text(empty_title, size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
-                ft.Text(empty_hint, size=TS_BODY_MD,
-                        color=ft.Colors.ON_SURFACE_VARIANT),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8, tight=True),
-        )]
+        list_ctrl.controls = [_empty_state(
+            ft.Icons.FOLDER_OPEN if folder_name else ft.Icons.HISTORY,
+            empty_title, empty_hint, dark=dark,
+            cta="New chat" if not folder_name else "",
+            on_cta=lambda: asyncio.ensure_future(_new_chat()))]
 
     # ------------------------------------------------ bulk-action bar (selection)
     bulk_bar = None
@@ -3660,17 +3685,11 @@ def build_search_page(app: "TakApp") -> ft.Control:
                             spacing=8, expand=True,
                             padding=ft.Padding.symmetric(horizontal=16, vertical=12))
     else:
-        body = ft.ListView([ft.Container(
-            alignment=ft.Alignment.CENTER,
-            padding=ft.Padding.only(top=80),
-            content=ft.Column([
-                ft.Icon(ft.Icons.SEARCH_OFF, size=52, color=ft.Colors.OUTLINE),
-                ft.Text("No matches" if query else "Type something to search",
-                        size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
-                ft.Text("Searches chat titles and every message.",
-                        size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8, tight=True),
-        )], expand=True)
+        body = ft.ListView([_empty_state(
+            ft.Icons.SEARCH_OFF,
+            "No matches" if query else "Type something to search",
+            "Searches chat titles and every message.", dark=dark)],
+            expand=True)
 
     appbar = ft.AppBar(
         leading=ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back",
@@ -3790,9 +3809,13 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             border_radius=R_CARD,
         )
 
-    def section(title: str, *controls) -> ft.Column:
+    def section(icon: str, title: str, *controls) -> ft.Column:
         return ft.Column([
-            ft.Text(title.upper(), size=12, weight=ft.FontWeight.W_700, color=accent),
+            ft.Row([
+                ft.Icon(icon, size=14, color=accent),
+                ft.Text(title.upper(), size=TS_LABEL_SM,
+                        weight=ft.FontWeight.W_700, color=accent),
+            ], spacing=6),
             *controls,
         ], spacing=8)
 
@@ -3806,60 +3829,32 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         on_click=lambda e: asyncio.ensure_future(app.show_key_dialog()),
     )
 
-    # ---- model
-    def _model_options() -> list:
-        """Favorites first (starred in the label), then the rest; keeps
-        the display order of the unstarred models intact."""
-        favs = [m for m in prefs.favorite_models if m in dict(app.models_cache)]
-        rest = [m for m, _ in app.models_cache if m not in favs]
-        out = []
-        for m in favs + rest:
-            d = dict(app.models_cache).get(m, "")
-            star = " ★ " if m in favs else ""
-            out.append(ft.DropdownOption(key=m, text=(star + m + ("  —  " + d if d else ""))))
-        return out
+    # ---- model (v1.4: tap row opens the searchable picker sheet)
+    def _cur_desc() -> str:
+        return dict(app.models_cache).get(prefs.model, "")
 
-    model_dd = ft.Dropdown(
-        label="Model", value=prefs.model, filled=True,
-        border_radius=R_FIELD, expand=True,
-        # long model+description labels must not force the dropdown wider
-        # than a phone screen (portrait overflow); the button wraps below.
-        options=_model_options(),
-        on_select=lambda e: _on_model(e),
-    )
-
-    def _toggle_fav(_e=None):
-        m = prefs.model
-        if m in prefs.favorite_models:
-            prefs.favorite_models = [x for x in prefs.favorite_models if x != m]
-        else:
-            prefs.favorite_models = (prefs.favorite_models + [m])[:10]
-        app.store.save_prefs()
-        model_dd.options = _model_options()
-        fav_btn.selected = m in prefs.favorite_models
-        page.update()
-
-    fav_btn = ft.IconButton(
-        icon=(ft.Icons.STAR_ROUNDED if prefs.model in prefs.favorite_models
-              else ft.Icons.STAR_OUTLINE_ROUNDED),
-        selected=(prefs.model in prefs.favorite_models),
-        icon_color=ACCENT if dark else ACCENT_DARK,
-        tooltip="Pin this model to the top of the list",
-        on_click=lambda e: _toggle_fav(),
-    )
-
-    def _on_model(e):
-        prefs.model = e.control.value or prefs.model
-        app.store.save_prefs()
-        fav_btn.icon = (ft.Icons.STAR_ROUNDED if prefs.model in prefs.favorite_models
-                        else ft.Icons.STAR_OUTLINE_ROUNDED)
-        fav_btn.selected = prefs.model in prefs.favorite_models
-        page.update()
-        toast(page, f"Model: {prefs.model}")
-
-    refresh_btn = ft.IconButton(
-        icon=ft.Icons.REFRESH, tooltip="Refresh model list", icon_color=accent,
-        on_click=lambda e: asyncio.ensure_future(app.refresh_models()),
+    model_row = ft.Container(
+        content=ft.Row([
+            ft.Icon(ft.Icons.SMART_TOY_OUTLINED, size=20, color=accent),
+            ft.Column([
+                ft.Text("Model", size=TS_BODY_MD, weight=ft.FontWeight.W_500),
+                ft.Text(prefs.model, size=TS_BODY_SM,
+                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS),
+                *([ft.Text(_cur_desc(), size=TS_BODY_SM,
+                           color=ft.Colors.with_opacity(0.6, ft.Colors.ON_SURFACE_VARIANT),
+                           max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)]
+                  if _cur_desc() else []),
+            ], spacing=1, expand=True, tight=True),
+            ft.IconButton(
+                icon=ft.Icons.REFRESH, tooltip="Refresh model list",
+                icon_color=accent, icon_size=20,
+                on_click=lambda e: asyncio.ensure_future(app.refresh_models())),
+            ft.Icon(ft.Icons.CHEVRON_RIGHT, size=20,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=8),
+        ink=True, border_radius=R_SM, on_click=lambda e: app.show_model_sheet(),
+        padding=ft.Padding.symmetric(horizontal=4, vertical=4),
     )
 
     # ---- generation
@@ -4076,7 +4071,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             actions=[
                 ft.TextButton(content=ft.Text("Cancel"),
                               on_click=lambda e: page.pop_dialog()),
-                ft.TextButton(content=ft.Text("Overwrite"),
+                ft.TextButton(content=ft.Text("Overwrite", color=ft.Colors.ERROR),
                               on_click=lambda e: _pick_mode(False)),
                 ft.FilledButton(content=ft.Text("Merge"),
                                 on_click=lambda e: _pick_mode(True)),
@@ -4086,11 +4081,6 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         page.show_dialog(dlg)
 
     backup_card = card(
-        ft.Row([
-            ft.Icon(ft.Icons.BACKUP, size=TS_TITLE_LG, color=accent),
-            ft.Text("Backup & restore", size=TS_BODY_MD, weight=ft.FontWeight.W_700),
-            ft.Container(expand=True),
-        ]),
         ft.Text("Export all chats, folders, schedules, templates and settings "
                 "to one JSON file. Your API key is NEVER included.",
                 size=12, color=ft.Colors.ON_SURFACE_VARIANT),
@@ -4123,12 +4113,6 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 
     myket_card = ft.Container(
         content=ft.Column([
-            ft.Row([
-                ft.Icon(ft.Icons.STOREFRONT, size=TS_TITLE_LG, color=ft.Colors.SECONDARY),
-                ft.Text("Myket", size=TS_BODY_MD, weight=ft.FontWeight.W_700),
-                ft.Container(expand=True),
-                ft.Text("official store", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-            ]),
             myket_row(ft.Icons.REFRESH, "Check for update",
                       "Opens Myket's update dialog (Myket 9.8.9+)",
                       MYKET_CHECK_UPDATE, MYKET_WEB_APP),
@@ -4145,15 +4129,11 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     )
 
     about_card = card(
-        ft.Row([
-            ft.Icon(ft.Icons.INFO_OUTLINE, size=TS_TITLE_LG, color=accent),
-            ft.Text("About", size=TS_BODY_MD, weight=ft.FontWeight.W_700),
-            ft.Container(expand=True),
-            ft.Text(f"v{APP_VERSION}", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-        ]),
         ft.Text("TakGroq chats with Groq's ultra-fast AI models from your phone. "
                 "Your API key and chats stay on this device; messages go directly "
                 "to api.groq.com and nowhere else.", size=TS_BODY_MD,
+                color=ft.Colors.ON_SURFACE_VARIANT),
+        ft.Text(f"Version {APP_VERSION}", size=TS_BODY_SM,
                 color=ft.Colors.ON_SURFACE_VARIANT),
         ft.Row([
             ft.TextButton(content=ft.Text("Groq console"),
@@ -4228,7 +4208,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 
         kids: list = [
             ft.Row([
-                ft.Icon(ft.Icons.SPEED, size=TS_TITLE_LG, color=accent),
+                ft.Icon(ft.Icons.SPEED, size=20, color=accent),
                 ft.Text(f"Current model: {cur}", size=TS_BODY_MD, weight=ft.FontWeight.W_700),
                 ft.Container(expand=True),
                 ft.Text("approximate", size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
@@ -4285,17 +4265,18 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                 center_title=True, bgcolor=ft.Colors.SURFACE,
             ),
             ft.ListView([
-                section("API", card(ft.Row([key_status, ft.Container(expand=True), change_key]),
-                                   ft.Row([model_dd, fav_btn, refresh_btn], spacing=4))),
-                section("Generation", card(
+                section(ft.Icons.KEY, "API", card(ft.Row([key_status, ft.Container(expand=True), change_key]),
+                                   ft.Divider(),
+                                   model_row)),
+                section(ft.Icons.TUNE, "Generation", card(
                     ft.Row([ft.Text("Temperature", size=14), ft.Container(expand=True), temp_val]),
                     temp_slider, max_tok)),
-                section("System prompt", card(sys_field, ft.Row([reset_sys]))),
-                section("Theme", card(theme_seg)),
-                section("Chat", chat_display_card),
-                section("Voice", voice_card),
-                section("Backup", backup_card),
-                section("Personalization", card(
+                section(ft.Icons.ARTICLE_OUTLINED, "System prompt", card(sys_field, ft.Row([reset_sys]))),
+                section(ft.Icons.PALETTE_OUTLINED, "Theme", card(theme_seg)),
+                section(ft.Icons.FORMAT_SIZE, "Chat", chat_display_card),
+                section(ft.Icons.RECORD_VOICE_OVER, "Voice", voice_card),
+                section(ft.Icons.BACKUP, "Backup", backup_card),
+                section(ft.Icons.PERSON_OUTLINE, "Personalization", card(
                     nick,
                     ft.Row([ft.Text("Enable personalization", size=14, expand=True), pers_switch]),
                     ft.Row([ft.Text("AI titles for new chats", size=14, expand=True),
@@ -4305,9 +4286,9 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                     ft.Divider(),
                     tone_dd, length_dd, formal_dd, lang_dd,
                 )),
-                section("Myket", myket_card),
-                section("Usage & limits", usage_card),
-                section("About", about_card),
+                section(ft.Icons.STOREFRONT, "Myket", myket_card),
+                section(ft.Icons.SPEED, "Usage & limits", usage_card),
+                section(ft.Icons.INFO_OUTLINE, "About", about_card),
                 ft.Container(height=24),
             ], spacing=12, padding=ft.Padding.symmetric(vertical=16, horizontal=16), expand=True),
         ], spacing=0, expand=True),
@@ -4614,8 +4595,11 @@ class TakApp:
             _close()
 
         dlg = ft.AlertDialog(
-            title=ft.Text("Edit schedule" if is_edit else "Schedule message",
-                          weight=ft.FontWeight.W_700),
+            title=ft.Row([
+                ft.Icon(ft.Icons.SCHEDULE_SEND, color=accent, size=22),
+                ft.Text("Edit schedule" if is_edit else "Schedule message",
+                        weight=ft.FontWeight.W_700),
+            ], spacing=8),
             content=ft.Column([
                 chat_dd, msg_field, kind_seg,
                 date_time_row,
@@ -4806,6 +4790,143 @@ class TakApp:
         toast(page, f"Imported ✓ {counts['chats']} chats ({counts['messages']} messages), "
                     f"{counts['folders']} folders, {counts['schedules']} schedules")
         self.rebuild_current_view()
+
+    # ------------------------------------------------------------ model picker
+    def show_model_sheet(self) -> None:
+        """Searchable model picker (v1.4): favorites section, per-model avatars,
+        live filtering, one-tap star. Replaces the old cramped dropdown."""
+        page = self.page
+        dark = self.dark
+        accent = ACCENT if dark else ACCENT_DARK
+        models = self.models_cache or list(FALLBACK_MODELS)
+        lookup = dict(models)
+
+        search = ft.TextField(
+            hint_text="Search models…", dense=True, filled=True,
+            border_radius=R_FIELD, prefix_icon=ft.Icons.SEARCH,
+            content_padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+            on_change=lambda e: _render_rows(),
+        )
+        rows_col = ft.Column(spacing=4, tight=True, scroll=ft.ScrollMode.AUTO,
+                              expand=True)
+        sheet_h = min(600, int((page.height or 700) * 0.72))
+
+        def _label(text: str) -> ft.Control:
+            return ft.Container(
+                padding=ft.Padding.only(left=12, top=8, bottom=4),
+                content=ft.Text(text.upper(), size=TS_LABEL_SM,
+                                weight=ft.FontWeight.W_700, color=accent),
+            )
+
+        def _row(mid: str) -> ft.Control:
+            cur = mid == self.prefs.model
+            desc = lookup.get(mid, "")
+
+            def _pick(_e=None):
+                self.prefs.model = mid
+                self.store.save_prefs()
+                _close()
+                toast(page, f"Model: {mid}")
+                self.rebuild_current_view()
+
+            def _star(_e=None):
+                if mid in self.prefs.favorite_models:
+                    self.prefs.favorite_models = [x for x in self.prefs.favorite_models
+                                                  if x != mid]
+                else:
+                    self.prefs.favorite_models = (self.prefs.favorite_models + [mid])[:10]
+                self.store.save_prefs()
+                _render_rows()
+
+            star_btn = ft.IconButton(
+                icon=(ft.Icons.STAR_ROUNDED if mid in self.prefs.favorite_models
+                      else ft.Icons.STAR_OUTLINE_ROUNDED),
+                icon_color=accent, icon_size=18, tooltip="Pin to top",
+                on_click=lambda e: _star(),
+            )
+            return ft.Container(
+                content=ft.Row([
+                    _avatar_circle(mid, mid, dark, size=40, font_px=14),
+                    ft.Column([
+                        ft.Row([
+                            ft.Text(mid, size=TS_BODY_MD,
+                                    weight=ft.FontWeight.W_600,
+                                    color=accent if cur else ft.Colors.ON_SURFACE),
+                            *([ft.Icon(ft.Icons.CHECK_ROUNDED, size=16,
+                                       color=accent)] if cur else []),
+                        ], spacing=4),
+                        *([ft.Text(desc, size=TS_BODY_SM,
+                                   color=ft.Colors.ON_SURFACE_VARIANT,
+                                   max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)]
+                          if desc else []),
+                    ], spacing=1, expand=True, tight=True),
+                    star_btn,
+                ], spacing=12),
+                padding=ft.Padding.symmetric(horizontal=12, vertical=4),
+                bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY) if cur else None,
+                border_radius=R_SM, ink=True, on_click=lambda e: _pick(),
+            )
+
+        def _render_rows():
+            q = (search.value or "").strip().lower()
+            favs = [m for m in self.prefs.favorite_models if m in lookup]
+            rows: list[ft.Control] = []
+            shown_fav = [m for m in favs
+                         if not q or q in m.lower() or q in lookup.get(m, "").lower()]
+            shown_all = [m for m, _ in models if m not in favs
+                         and (not q or q in m.lower() or q in lookup.get(m, "").lower())]
+            if shown_fav:
+                rows.append(_label("Favorites"))
+                rows += [_row(m) for m in shown_fav]
+            if shown_all:
+                rows.append(_label("All models"))
+                rows += [_row(m) for m in shown_all]
+            if not rows:
+                rows.append(ft.Container(
+                    padding=ft.Padding.all(24), alignment=ft.Alignment.CENTER,
+                    content=ft.Text("No models match your search", size=TS_BODY_MD,
+                                     color=ft.Colors.ON_SURFACE_VARIANT),
+                ))
+            rows_col.controls = rows
+            try:
+                page.update()
+            except Exception:  # noqa: BLE001
+                pass
+
+        sheet = ft.BottomSheet(
+            content=ft.Container(
+                padding=ft.Padding.symmetric(horizontal=8, vertical=8),
+                content=ft.Column([
+                    ft.Row([
+                        ft.Icon(ft.Icons.SMART_TOY_OUTLINED, size=20, color=accent),
+                        ft.Text("Choose a model", size=TS_TITLE_MD,
+                                weight=ft.FontWeight.W_700),
+                        ft.Container(expand=True),
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18,
+                                      tooltip="Close", on_click=lambda e: _close()),
+                    ], spacing=8),
+                    ft.Container(
+                        padding=ft.Padding.symmetric(horizontal=4),
+                        content=search),
+                    rows_col,
+                ], spacing=8, tight=True, height=sheet_h),
+            ),
+        )
+
+        def _close():
+            sheet.open = False
+            try:
+                page.update()
+            except Exception:  # noqa: BLE001
+                pass
+
+        page.show_dialog(sheet)
+        sheet.open = True
+        _render_rows()
+        try:
+            search.focus()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------ dialogs
     async def show_key_dialog(self) -> None:
@@ -5096,7 +5217,13 @@ class TakApp:
             ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             center_title=False,
             bgcolor=ft.Colors.SURFACE,
-            actions=[_menu()],
+            actions=[
+                # quick model switch without leaving the chat (v1.4)
+                ft.IconButton(
+                    icon=ft.Icons.TUNE, tooltip="Switch model",
+                    on_click=lambda e: self.show_model_sheet()),
+                _menu(),
+            ],
         )
 
 

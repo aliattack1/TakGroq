@@ -127,3 +127,36 @@ sheet without the ⋮ menu); char counter "n / 12,000" appears past 80% of the
 cap; counter row under the input.
 **Check:** tests+smoke green; snapshot shows "Templates" + "Jump to latest"
 + composer row.
+
+### C11 — Model picker sheet (done)
+**Research:** long model lists need search + favorites; dropdowns fail on
+phones with long labels.
+**Applied:** `show_model_sheet()` — searchable bottom sheet: per-model avatar
+circles, FAVORITES/ALL MODELS sections, one-tap star, current model checked
++ tinted; Settings' dropdown replaced by a summary row that opens the sheet;
+chat app bar gained a Tune button for in-chat model switching.
+**Check:** tests+smoke green; E2E: sheet opens from Settings, "L" avatar rows
+render, "kimi" query filters to the empty state (mock serves 3 models).
+
+### C12 — Settings sections (done)
+**Applied:** section() takes an icon; 11 sections got icons; duplicate in-card
+headers removed (Backup, Myket, About) with the version moved into the About
+body; fixed two card icons accidentally enlarged by the type-scale pass.
+**Check:** tests+smoke green; settings snapshot shows labeled cards.
+
+### C13 — Dialogs (done)
+**Applied:** icon+title header pattern everywhere (prompt dialogs, schedule
+dialog); destructive actions in red (folder Delete, backup Overwrite).
+**Check:** tests+smoke green (both dialogs construct).
+
+### C14 — Snackbars (done)
+**Applied:** MD3 snackbars — check/error icon, inverse-surface bg (error
+container for failures), floating behavior, 3s duration, 12dp margin,
+12dp radius.
+**Check:** tests+smoke green.
+
+### C15 — Empty states (done)
+**Applied:** shared `_empty_state()` helper — icon in a 96dp tonal circle,
+title, hint, optional CTA. Chats ("New chat" CTA), search, schedules
+("New schedule" CTA), templates, and the chat screen all use it.
+**Check:** tests+smoke green; chats snapshot shows "38m" meta + badge row.
