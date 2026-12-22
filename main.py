@@ -8,7 +8,7 @@ import urllib.request
 import urllib.error
 import uuid
 from dataclasses import dataclass, field, asdict
-from datetime import date as _date, datetime as _datetime, time as _dtime
+from datetime import date as _date, datetime as _datetime, time as _dtime, timedelta as _timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
@@ -1602,6 +1602,27 @@ def _current_page() -> "ft.Page":
 
 _PAGE_REF: list = [None]   # set by TakApp.__init__ (module-level singleton)
 
+def toast_action(page: ft.Page, msg: str, action_label: str,
+                 on_action) -> None:
+    """Snackbar with one action button — the Undo pattern (NN/g: undo
+    beats confirm for recoverable actions)."""
+    page.show_dialog(ft.SnackBar(
+        content=ft.Row([
+            ft.Icon(ft.Icons.INFO_OUTLINE_ROUNDED, size=16,
+                    color=ft.Colors.ON_INVERSE_SURFACE),
+            ft.Text(msg, size=TS_BODY_MD, color=ft.Colors.ON_INVERSE_SURFACE,
+                    expand=True),
+        ], spacing=8, tight=True),
+        bgcolor=ft.Colors.INVERSE_SURFACE,
+        behavior=ft.SnackBarBehavior.FLOATING,
+        duration=5000,
+        margin=12,
+        shape=ft.RoundedRectangleBorder(radius=R_SM),
+        action=ft.SnackBarAction(label=action_label,
+                                 on_click=lambda e: on_action()),
+    ))
+
+
 def toast(page: ft.Page, msg: str, error: bool = False) -> None:
     """MD3 snackbar: icon + inverse-surface color, floating behavior, ~3s."""
     icon = ft.Icons.ERROR_OUTLINE_ROUNDED if error else ft.Icons.CHECK_CIRCLE_ROUNDED
@@ -1847,6 +1868,14 @@ def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False,
     """Message content: Markdown runs + fenced code rendered as our own
     code cards (language header + Copy button INSIDE the card, next to
     the code — not as chips at the end of the bubble)."""
+    if streaming and not msg.content.strip():
+        # zero tokens yet: show liveness, not a bare cursor
+        return ft.Row([
+            ft.ProgressRing(width=12, height=12, stroke_width=2,
+                            color=ft.Colors.SECONDARY),
+            ft.Text("Thinking…", size=TS_BODY_MD, italic=True,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=8)
     content = msg.content if msg.content.strip() else ("▌" if streaming else "")
     # short plain messages (no code, no newlines, short) measure their
     # intrinsic width so the bubble can hug the text; anything longer uses
@@ -2011,6 +2040,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
                    show_speak: bool = False, on_speak=None,
                    line_numbers: bool = False, wrap_code: bool = True,
                    on_template=None, on_retry_edit=None,
+                   on_queued_remove=None,
                    find_query: str = "", find_current: bool = False) -> ft.Control:
     """One chat bubble. User = right-aligned orange tint; AI = left card with
     model chip. The trailing ⋮ menu gives Edit / Copy / Retry / Delete.
@@ -2079,17 +2109,44 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE),
             border_radius=R_XS,
         ))
-    if msg.queued:
-        # queued user message: waiting for the current reply to finish
+    if msg.queued and on_queued_remove is not None:
+        # queued user message: waiting for the current reply to finish.
+        # The chip itself is the cancel affordance — tap the ✕ to drop it.
         chips.append(ft.Container(
             content=ft.Row([
-                ft.Icon(ft.Icons.HOURGLASS_TOP, size=TS_LABEL_SM, color=ft.Colors.ON_SECONDARY_CONTAINER),
+                ft.Icon(ft.Icons.HOURGLASS_TOP, size=TS_LABEL_SM,
+                        color=ft.Colors.ON_SECONDARY_CONTAINER),
                 ft.Text("queued", size=TS_LABEL_SM, color=ft.Colors.ON_SECONDARY_CONTAINER,
                         weight=ft.FontWeight.W_500),
+                ft.Icon(ft.Icons.CLOSE, size=TS_LABEL_SM,
+                        color=ft.Colors.ON_SECONDARY_CONTAINER),
             ], spacing=4),
             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
             bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.SECONDARY),
+            border_radius=R_XS, ink=True,
+            tooltip="Queued — tap to remove",
+            on_click=lambda e, m=msg: on_queued_remove(m),
+        ))
+    elif msg.queued:
+        chips.append(ft.Container(
+            content=ft.Text("queued", size=TS_LABEL_SM,
+                            color=ft.Colors.ON_SECONDARY_CONTAINER,
+                            weight=ft.FontWeight.W_500),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.SECONDARY),
             border_radius=R_XS,
+        ))
+    if msg.error and on_retry is not None:
+        # failed send: recovery is one tap, not a menu (UX4)
+        chips.append(ft.TextButton(
+            content=ft.Row([
+                ft.Icon(ft.Icons.REPLAY, size=TS_LABEL_SM, color=ft.Colors.ERROR),
+                ft.Text("Retry", size=TS_LABEL_SM, color=ft.Colors.ERROR,
+                        weight=ft.FontWeight.W_600),
+            ], spacing=4),
+            style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=0)),
+            tooltip="Send this again",
+            on_click=lambda e, m=msg: asyncio.ensure_future(on_retry(m)),
         ))
 
     # copy affordance for code now lives INSIDE each code card (see
@@ -2273,6 +2330,8 @@ class ChatScreen:
             style=ft.ButtonStyle(shape=ft.CircleBorder()),
             on_click=lambda e: self.stop(),
         )
+        # messages that arrived while the user was scrolled up
+        self._new_while_away = 0
         # jump-to-latest button: sits at the left of the composer row;
         # hidden while we're already at the bottom
         self.jump_btn = ft.IconButton(
@@ -2365,16 +2424,32 @@ class ChatScreen:
             pass
 
     def _on_scroll(self, e) -> None:
-        """Show the jump-to-bottom pill when the user is away from the bottom."""
+        """Show the jump-to-bottom pill when the user is away from the bottom.
+        While away, incoming messages bump a +N badge instead of jumping."""
         try:
             offset = float(getattr(e, "offset", 0) or 0)
             max_off = float(getattr(e, "max_scroll_extent", 0) or 0)
             at_bottom = max_off <= 0 or offset >= max_off - 400
+            if at_bottom:
+                self._new_while_away = 0
+                self._sync_jump_badge()
             if self.jump_btn.visible == at_bottom:
                 self.jump_btn.visible = not at_bottom
                 self.page.update()
         except Exception:  # noqa: BLE001
             pass
+
+    def _sync_jump_badge(self) -> None:
+        """Reflect the unread count on the jump pill (0 → no badge)."""
+        n = getattr(self, "_new_while_away", 0)
+        badge = (ft.Badge(text=f"+{n}", bgcolor=ACCENT if self.dark else ACCENT_DARK)
+                 if n > 0 else None)
+        if self.jump_btn.badge != badge:
+            self.jump_btn.badge = badge
+            try:
+                self.page.update()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------ rendering
     def rebuild(self) -> None:
@@ -2414,6 +2489,7 @@ class ChatScreen:
             wrap_code=getattr(prefs, "code_wrap", True),
             on_template=self.save_template,
             on_retry_edit=self.retry_with_edit,
+            on_queued_remove=self.remove_queued,
             find_query=self.find_query,
             find_current=(self._current_find_msg() is m),
         )
@@ -2537,6 +2613,12 @@ class ChatScreen:
             except Exception:  # noqa: BLE001
                 pass
             self.open_templates()     # reopen refreshed
+
+            def _undo():
+                self.store.upsert_template(t)
+                self.open_templates()
+
+            toast_action(page, "Template deleted", "Undo", _undo)
 
         rows = []
         for t in templates:
@@ -2834,18 +2916,31 @@ class ChatScreen:
         self._last_paint = now
         if self.msgs_view.controls and self.chat.messages:
             self.msgs_view.controls[-1] = self._render_msg(ai_msg)
+        if self.jump_btn.visible:
+            self._new_while_away = getattr(self, "_new_while_away", 0) + 1
+            self._sync_jump_badge()
         self.page.update()
 
     def _set_busy(self, busy: bool) -> None:
         self.streaming = busy
         # composer STAYS enabled while streaming — typing sends the message
-        # to the persistent queue instead of being blocked
+        # to the persistent queue instead of being blocked. The hint states
+        # what Enter will do RIGHT NOW so queueing is never a surprise.
+        self.composer.hint_text = ("Queue a message — sent when this reply ends…"
+                                   if busy else "Message TakGroq…")
         self.send_btn.visible = not busy
         self.stop_btn.visible = busy
 
     def stop(self) -> None:
         if self.stop_event:
             self.stop_event.set()
+
+    def note_new_message(self) -> None:
+        """A message arrived; badge it if the user is away from the bottom."""
+        if self.jump_btn.visible:
+            self._new_while_away = getattr(self, "_new_while_away", 0) + 1
+            self._sync_jump_badge()
+        self._scroll_bottom()
 
     def _scroll_bottom(self) -> None:
         try:
@@ -2905,6 +3000,15 @@ class ChatScreen:
 
     async def copy_msg(self, msg: Msg) -> None:
         await copy_text(self.page, msg.content)
+
+    def remove_queued(self, msg: Msg) -> None:
+        """Drop one queued message (the ✕ on its chip)."""
+        if msg in self.chat.messages:
+            self.chat.messages.remove(msg)
+            self.store.save_chat(self.chat)
+            self.rebuild()
+            self.app.rebuild_current_view()   # refresh the queue banner count
+            self.page.update()
 
     async def retry_msg(self, msg: Msg) -> None:
         """Retry an AI message: drop it (and everything after) and regenerate."""
@@ -3183,18 +3287,39 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         content_padding=ft.Padding.symmetric(horizontal=12, vertical=8),
         on_submit=lambda e: _run_search(e.control.value or ""),
         on_change=lambda e: _search_hint(e.control.value or ""),
+        # (live search wired above; Enter still works for instant results)
     )
 
-    def _search_hint(q: str):
-        if not q.strip():
-            app.search_query = ""
-            app.rebuild_current_view()
+    _debounce = {"task": None}
+
+    def _live_search(q: str):
+        app.search_query = q.strip()
+        app.view = "search" if app.search_query else "chats"
+        app._render()
 
     def _run_search(q: str):
-        app.search_query = q.strip()
-        if app.search_query:
-            app.view = "search"
-            app._render()
+        # Enter skips the debounce and runs immediately
+        _debounce["task"] and _debounce["task"].cancel()
+        _live_search(q)
+
+    def _search_hint(q: str):
+        """Search-as-you-type: 300ms after the last keystroke the results
+        update live; clearing the field returns to the chat list."""
+        task = _debounce["task"]
+        if task is not None:
+            task.cancel()
+            _debounce["task"] = None
+        if not q.strip():
+            if app.view == "search":
+                _live_search("")
+            return
+
+        async def _go():
+            await asyncio.sleep(0.3)
+            _debounce["task"] = None
+            _live_search(q)
+
+        _debounce["task"] = asyncio.ensure_future(_go())
 
     # ---------------------------------------------------------- selection
     def _toggle_select(cid: str):
@@ -3232,11 +3357,20 @@ def build_chats_page(app: "TakApp") -> ft.Control:
 
     def _do_bulk_delete():
         n = len(selection)
+        saved = [c for c in (app.store.load_chat(cid) for cid in list(selection))
+                 if c is not None]
         for cid in list(selection):
             app.store.delete_chat(cid)
         selection.clear()
-        toast(page, f"Deleted {n} chat{'s' if n != 1 else ''}")
         app.rebuild_current_view()
+
+        def _undo():
+            for c in saved:
+                app.store.save_chat(c)
+            app.rebuild_current_view()
+
+        toast_action(page, f"Deleted {n} chat{'s' if n != 1 else ''}",
+                     "Undo", _undo)
 
     def _bulk_move(fid: str):
         moved = 0
@@ -3363,6 +3497,9 @@ def build_chats_page(app: "TakApp") -> ft.Control:
 
     def _tile(c: "Chat") -> ft.Control:
         preview = _preview_text(c)
+        # unsent draft? it must be visible BEFORE reopening the chat
+        draft = ((getattr(app.prefs, "drafts", None) or {}).get(c.id)
+                 or "").strip()
         selected = c.id in selection
         n_sch = len(schedules_by_chat.get(c.id, []))
         leading = _avatar_circle(
@@ -3419,14 +3556,19 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 _toggle_select(c.id)
 
             def _del():
-                confirm_dialog(page, "Delete chat?",
-                              f"\"{c.title or 'New chat'}\" and its whole history will be deleted.",
-                              on_yes=lambda: _do_delete(c))
+                _do_delete(c)   # instant + undoable (NN/g over confirm)
 
             def _do_delete(cc: "Chat"):
                 app.store.delete_chat(cc.id)
                 selection.discard(cc.id)
                 app.rebuild_current_view()
+
+                def _undo():
+                    app.store.save_chat(cc)
+                    app.rebuild_current_view()
+
+                toast_action(page, f"Deleted \"{cc.title or 'New chat'}\"",
+                             "Undo", _undo)
 
             def _move_to(fid: str):
                 cc = app.store.load_chat(c.id)
@@ -3509,9 +3651,14 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                                 color=ft.Colors.ON_SURFACE_VARIANT),
                     ], spacing=8),
                     ft.Row([
-                        ft.Text(preview or "No messages yet", size=TS_BODY_SM,
-                                color=ft.Colors.ON_SURFACE_VARIANT if preview
-                                else ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT),
+                        *([ft.Text("Draft", size=TS_LABEL_SM, weight=ft.FontWeight.W_600,
+                                   color=ft.Colors.SECONDARY)] if draft else []),
+                        ft.Text((f"Draft: {draft}" if draft else
+                                (preview or "No messages yet")),
+                                size=TS_BODY_SM, italic=bool(draft),
+                                color=(ft.Colors.SECONDARY if draft
+                                       else ft.Colors.ON_SURFACE_VARIANT if preview
+                                       else ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT)),
                                 max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
                         *([sch_badge] if sch_badge is not None else []),
                         *([ft.Container(
@@ -3770,6 +3917,8 @@ def build_onboarding(app: "TakApp") -> ft.Control:
     ring = ft.ProgressRing(width=22, height=22, visible=False)
 
     async def _check():
+        # pasted keys often carry a trailing newline or spaces
+        key_field.value = " ".join((key_field.value or "").split())
         key = (key_field.value or "").strip()
         status.color = ft.Colors.ERROR
         if not key.lower().startswith("gsk_"):
@@ -4468,8 +4617,17 @@ class TakApp:
         is_edit = edit is not None
         kind = edit.kind if is_edit else "once"
         at_dt = _datetime.fromtimestamp(edit.at) if (is_edit and edit.at) else _datetime.now()
-        picked_date: list = [at_dt.date() if is_edit else _datetime.now().date()]
-        picked_time: list = [at_dt.time() if is_edit else _datetime.now().time()]
+        # new schedules default to the NEXT 9 AM (never "right now", which
+        # immediately fails the "future time" check one second later)
+        if is_edit:
+            _def_d, _def_t = at_dt.date(), at_dt.time()
+        else:
+            _now = _datetime.now()
+            _nine = _dtime(9, 0)
+            _def_d = (_now if _now.time() < _nine else _now + _timedelta(days=1))
+            _def_d, _def_t = _def_d.date(), _nine
+        picked_date: list = [at_dt.date() if is_edit else _def_d]
+        picked_time: list = [at_dt.time() if is_edit else _def_t]
         weekday = edit.weekday if (is_edit and edit.weekday >= 0) else time.localtime().tm_wday
 
         msg_field = ft.TextField(
@@ -4601,7 +4759,14 @@ class TakApp:
             elif kind_cur == "weekly":
                 wd_name = ["Monday", "Tuesday", "Wednesday", "Thursday",
                            "Friday", "Saturday", "Sunday"][weekday]
-                info.value = f"Every {wd_name} at {picked_time[0].strftime('%H:%M')}"
+                try:
+                    interval = max(1, int((interval_field.value or "1").strip() or "1"))
+                except ValueError:
+                    interval = 1
+                probe = Schedule(kind="weekly", at=at, interval=interval,
+                                 weekday=weekday)
+                info.value = (f"Every {wd_name} at {picked_time[0].strftime('%H:%M')} — "
+                              f"next {fmt_next_run(probe.next_run())}")
             else:
                 info.value = f"First send: {time.strftime('%a %d %b %H:%M', time.localtime(at))}"
             try:
@@ -4628,7 +4793,15 @@ class TakApp:
             except Exception:  # noqa: BLE001
                 pass
 
-        def _save():
+        def _first_run_preview() -> float:
+            """Local preview of when this schedule would fire (approximate:
+            uses the picked date/time even if it's today)."""
+            try:
+                return _parse_at() or time.time()
+            except Exception:  # noqa: BLE001
+                return time.time()
+
+        async def _save():
             text = (msg_field.value or "").strip()[:MAX_INPUT_CHARS]
             if not text:
                 toast(page, "Message is empty", error=True)
@@ -4643,9 +4816,11 @@ class TakApp:
             except ValueError:
                 interval = 1
             if kind_cur == "once" and at <= time.time() + 5:
-                toast(page, "Pick a time in the future", error=True)
+                toast(page, "Pick a time in the future — schedules run in "
+                            "your local time", error=True)
                 return
             wd = weekday if kind_cur == "weekly" else -1
+            _next_label = fmt_next_run(at)
             if is_edit:
                 edit.message = text
                 edit.kind = kind_cur
@@ -4680,6 +4855,8 @@ class TakApp:
             content=ft.Column([
                 chat_dd, msg_field, kind_seg,
                 date_time_row,
+                ft.Text(f"Runs in your local time ({time.tzname[0]})",
+                        size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
                 wd_container,
                 interval_field, info,
             ], spacing=12, tight=True, scroll=ft.ScrollMode.AUTO),
@@ -4911,10 +5088,20 @@ class TakApp:
             desc = lookup.get(mid, "")
 
             def _pick(_e=None):
-                self.prefs.model = mid
-                self.store.save_prefs()
-                _close()
-                toast(page, f"Model: {mid}")
+                if self.view == "chat" and self.chat_screen is not None:
+                    # switching inside a chat changes THAT chat's model
+                    # (it remembers per chat since v1.3) — say so
+                    self.prefs.model = mid
+                    self.chat_screen.chat.model = mid
+                    self.store.save_chat(self.chat_screen.chat)
+                    self.store.save_prefs()
+                    _close()
+                    toast(page, f"Model for this chat: {mid}")
+                else:
+                    self.prefs.model = mid
+                    self.store.save_prefs()
+                    _close()
+                    toast(page, f"Default model: {mid}")
                 self.rebuild_current_view()
 
             def _star(_e=None):
@@ -5030,10 +5217,28 @@ class TakApp:
         self._key_dialog_open = True
         page = self.page
         prefs = self.prefs
+        key_hint = ft.Text("", size=TS_LABEL_SM)
         tf = ft.TextField(label="Groq API key", value=prefs.api_key, password=True,
                           can_reveal_password=True, border_radius=R_FIELD, filled=True,
                           autofocus=True, hint_text="gsk_…",
+                          on_change=lambda e: _live_check(),
                           on_submit=lambda e: asyncio.ensure_future(_save()))
+
+        def _live_check():
+            """Inline feedback while typing: Groq keys start with gsk_."""
+            k = (tf.value or "").strip()
+            if not k:
+                key_hint.value = ""
+            elif not k.lower().startswith("gsk_"):
+                key_hint.value = "Groq keys usually start with gsk_ — double-check it"
+                key_hint.color = ft.Colors.ERROR
+            else:
+                key_hint.value = "Looks like a Groq key ✓" if len(k) >= 20 else ""
+                key_hint.color = ft.Colors.SECONDARY
+            try:
+                page.update()
+            except Exception:  # noqa: BLE001
+                pass
 
         async def _save():
             key = (tf.value or "").strip()
@@ -5057,7 +5262,8 @@ class TakApp:
             title=ft.Row([ft.Icon(ft.Icons.KEY, color=ACCENT, size=22),
                           ft.Text("Your Groq API key", weight=ft.FontWeight.W_600)], spacing=8),
             # responsive width (fixed 320px overflowed narrow phones)
-            content=ft.Container(content=tf, expand=True),
+            content=ft.Container(content=ft.Column([tf, key_hint], spacing=4,
+                                                   tight=True), expand=True),
             actions=[
                 ft.TextButton(content=ft.Text("Cancel"), on_click=_cancel),
                 ft.FilledButton(content=ft.Text("Save"), on_click=lambda e: asyncio.ensure_future(_save())),
@@ -5346,6 +5552,18 @@ class TakApp:
 
 # ============================================================ main
 async def app_main(page: ft.Page):
+    # UX7: Escape closes the topmost dialog/sheet (web/desktop keyboard)
+    def _on_key(e) -> None:
+        try:
+            if getattr(e, "key", "") == "Escape":
+                page.pop_dialog()
+                page.update()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        page.on_keyboard_event = _on_key
+    except Exception:  # noqa: BLE001
+        pass
     app = TakApp(page)
     page.on_close = lambda e: None
     if app.prefs.onboarded and app.prefs.api_key:
