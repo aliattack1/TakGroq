@@ -43,6 +43,16 @@ FALLBACK_MODELS: list[tuple[str, str]] = [
 DEFAULT_MODEL = "llama-3.3-70b-versatile"
 
 MAX_HISTORY = 40              # messages sent to the API per turn
+# --- v1.6 "never stop mid-answer" engine --------------------------------
+MAX_CONTINUATIONS = 4         # extra rounds when the reply hits max_tokens
+MAX_RATE_WAITS = 3            # rate-limit windows we'll wait out per reply
+MAX_NET_RETRIES = 3           # connection retries per request
+RATE_WAIT_CAP = 120.0         # never sleep longer than this on a 429
+CONTINUE_NUDGE = (
+    "Your reply hit the length limit and was cut off mid-answer. Continue "
+    "EXACTLY where you stopped: do not repeat any text, do not apologize, do "
+    "not summarize, do not start over — continue mid-sentence if that is "
+    "where it stopped. If the answer was already complete, reply only: DONE.")
 MAX_INPUT_CHARS = 12_000      # per-message character cap
 DEFAULT_MAX_TOKENS = 2048
 REQUEST_TIMEOUT = 180        # seconds; Groq streams can take a while
@@ -243,18 +253,27 @@ class Msg:
     edited: bool = False
     error: bool = False
     queued: bool = False           # queued while another reply was streaming
+    status: str = ""              # v1.6 transient: "Rate limit — resuming…"
+    # v1.6 plugins: [{name, args, ok, output}] — tool calls this turn made
+    tool_calls: list = field(default_factory=list)
+    local: bool = False           # slash-command turn: never sent to the API
 
     def to_dict(self) -> dict:
         return {"role": self.role, "content": self.content, "ts": self.ts,
                 "model": self.model, "edited": self.edited, "error": self.error,
-                "queued": self.queued}
+                "queued": self.queued,
+                "tool_calls": [dict(tc) for tc in self.tool_calls] if self.tool_calls else [],
+                "local": bool(self.local)}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Msg":
         return cls(role=str(d.get("role", "user")), content=str(d.get("content", "")),
                    ts=float(d.get("ts") or 0), model=str(d.get("model", "")),
                    edited=bool(d.get("edited")), error=bool(d.get("error")),
-                   queued=bool(d.get("queued")))
+                   queued=bool(d.get("queued")),
+                   tool_calls=[dict(tc) for tc in (d.get("tool_calls") or [])
+                               if isinstance(tc, dict)],
+                   local=bool(d.get("local")))
 
 
 @dataclass
@@ -673,19 +692,24 @@ async def run_scheduled_reply(store: "Store", prefs: "Prefs", chat: "Chat",
 
     try:
         api_messages = build_api_messages(prefs, chat.system_prompt, history)
-        async for delta in groq_stream_chat(
+
+        def _on_delta(_d: str, full: str) -> None:
+            ai_msg.content = full
+            if on_delta is not None:
+                on_delta(ai_msg)
+
+        res = await run_completion(
             api_key=prefs.api_key, model=model, messages=api_messages,
             base_url=prefs.base_url or GROQ_BASE, max_tokens=prefs.max_tokens,
             temperature=prefs.temperature, usage_callback=_on_usage,
-        ):
-            buf += delta
-            ai_msg.content = buf
-            if on_delta is not None:
-                on_delta(ai_msg)
-    except GroqError as ex:
-        ai_msg.error = True
-        ai_msg.content = (f"⚠️ {ex.message}" if ex.kind != "aborted"
-                          else (buf + "\n\n*(stopped)*").strip())
+            on_delta=_on_delta,
+        )
+        ai_msg.content = res["content"]
+        if res["aborted"]:
+            ai_msg.content = (res["content"] + "\n\n*(stopped)*").strip()
+        elif res["error"] is not None:
+            ai_msg.error = True
+            ai_msg.content = f"⚠️ {res['error'].message}"
     except Exception as ex:  # noqa: BLE001
         ai_msg.error = True
         ai_msg.content = f"⚠️ {ex}"
@@ -1263,13 +1287,31 @@ class Store:
 
 # ================================================================== Groq client
 class GroqError(Exception):
-    def __init__(self, message: str, kind: str = "error") -> None:
+    def __init__(self, message: str, kind: str = "error",
+                 retry_after: Optional[float] = None) -> None:
         super().__init__(message)
         self.message = message
         self.kind = kind            # error | auth | rate | network | aborted
+        self.retry_after = retry_after   # seconds until the limit resets (429)
 
 
-def _friendly_error(status: int, body: str) -> GroqError:
+def _parse_reset_seconds(raw: str) -> Optional[float]:
+    """'1.2s' / '12ms' / '30' → seconds (float); None if unparseable."""
+    if raw is None:
+        return None
+    t = str(raw).strip().lower()
+    try:
+        if t.endswith("ms"):
+            return float(t[:-2]) / 1000.0
+        if t.endswith("s"):
+            return float(t[:-1])
+        return float(t)
+    except (ValueError, TypeError):
+        return None
+
+
+def _friendly_error(status: int, body: str,
+                    headers: Optional[dict] = None) -> GroqError:
     """Groq HTTP error -> short actionable message."""
     msg = ""
     try:
@@ -1286,7 +1328,22 @@ def _friendly_error(status: int, body: str) -> GroqError:
     if status == 404:
         return GroqError("Model not found — it may be deprecated. Pick another model.", "error")
     if status == 429:
-        return GroqError("Rate limit reached. Wait a moment or pick a smaller model.", "rate")
+        # how long until the limit resets? Groq reports it in the error JSON
+        # (error.retry_after, seconds) and/or response headers.
+        wait = None
+        try:
+            if isinstance(e, dict):
+                wait = _parse_reset_seconds(e.get("retry_after"))
+        except Exception:  # noqa: BLE001
+            pass
+        if wait is None:
+            wait = _parse_reset_seconds(headers.get("retry-after") if headers
+                                        else None)
+        if wait is None and headers:
+            wait = _parse_reset_seconds(headers.get("x-ratelimit-reset-requests")
+                                        or headers.get("x-ratelimit-reset-tokens"))
+        return GroqError("Rate limit reached. Wait a moment or pick a smaller "
+                         "model.", "rate", retry_after=wait)
     if status >= 500:
         return GroqError("Groq server error — try again in a moment.", "error")
     return GroqError(msg or f"Request failed (HTTP {status}).", "error")
@@ -1464,8 +1521,14 @@ async def groq_stream_chat(
     temperature: float = 0.7,
     stop: Optional[asyncio.Event] = None,
     usage_callback=None,
-) -> AsyncIterator[str]:
-    """Yield assistant text deltas from Groq's OpenAI-compatible endpoint.
+    tools: Optional[list] = None,
+) -> AsyncIterator[tuple]:
+    """Yield EVENTS from Groq's OpenAI-compatible endpoint:
+
+      ("delta", text)                     — a piece of the answer
+      ("finish", "stop"|"length"|…)       — why the model stopped
+      ("tool_calls", [calls])              — model wants tools executed
+      (only to internal consumers) meta/usage still flow via callback
 
     Stdlib-only: the blocking HTTPS call runs in a worker thread; SSE lines
     flow through an asyncio Queue. A set `stop` event cancels mid-stream.
@@ -1479,6 +1542,8 @@ async def groq_stream_chat(
         "stream": True,
         "max_tokens": max_tokens,
         "temperature": temperature,
+        # function calling (v1.6 plugins): sent only when tools are enabled
+        **({"tools": tools} if tools else {}),
     }).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Authorization": f"Bearer {api_key}",
@@ -1520,7 +1585,8 @@ async def groq_stream_chat(
                 raw = e.read().decode("utf-8", "replace")
             except Exception:  # noqa: BLE001
                 raw = ""
-            queue.put_nowait(("err", _friendly_error(e.code, raw)))
+            queue.put_nowait(("err", _friendly_error(
+                e.code, raw, {str(k).lower(): str(v) for k, v in (e.headers or {}).items()})))
         except Exception as e:  # noqa: BLE001
             queue.put_nowait(("err", GroqError(f"Connection failed: {e}", "network")))
 
@@ -1529,6 +1595,7 @@ async def groq_stream_chat(
     aborted = False
     usage_fired = False
     resp_headers: dict = {}
+    _tc_acc: dict[int, dict] = {}      # tool-call assembly (by index)
     try:
         while True:
             if stop is not None and stop.is_set():
@@ -1584,15 +1651,158 @@ async def groq_stream_chat(
                     except Exception:  # noqa: BLE001
                         pass
                 choices = obj.get("choices") or []
-                if choices:
-                    delta = (choices[0].get("delta") or {}).get("content")
-                    if delta:
-                        yield delta
+                if not choices:
+                    continue
+                ch = choices[0] or {}
+                delta = ch.get("delta") or {}
+                text = delta.get("content")
+                if text:
+                    yield ("delta", text)
+                # ---- tool calls: fragments arrive across chunks, assembled
+                # by index into {id, name, arguments}
+                for tc in (delta.get("tool_calls") or []):
+                    idx = int(tc.get("index") or 0)
+                    slot = _tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    fn = tc.get("function") or {}
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    if fn.get("name"):
+                        slot["name"] = slot["name"] + fn["name"] if fn["name"].startswith(
+                            slot["name"]) and slot["name"] else fn["name"]
+                    if fn.get("arguments"):
+                        slot["arguments"] += fn["arguments"]
+                # ---- finish reason
+                fr = ch.get("finish_reason")
+                if fr:
+                    if fr == "tool_calls" and _tc_acc:
+                        yield ("tool_calls", [dict(_tc_acc[i]) for i in sorted(_tc_acc)])
+                    yield ("finish", str(fr))
     except GeneratorExit:
         raise
     finally:
         if aborted:
             raise GroqError("Stopped.", "aborted")
+
+
+# ================================================== reply completion engine
+async def _interruptible_sleep(seconds: float, stop: Optional[asyncio.Event],
+                               on_status=None, template: str = "{n}s") -> bool:
+    """Sleep in 1s steps; report remaining time via on_status. Returns True
+    if `stop` was set during the wait (i.e. the user aborted)."""
+    remaining = max(1, int(round(seconds)))
+    for _ in range(remaining):
+        if stop is not None and stop.is_set():
+            return True
+        if on_status is not None:
+            try:
+                on_status(template.format(n=remaining))
+            except Exception:  # noqa: BLE001
+                pass
+        await asyncio.sleep(1.0)
+    return stop is not None and stop.is_set()
+
+
+async def run_completion(*, api_key: str, model: str, messages: list[dict],
+                         base_url: str = GROQ_BASE,
+                         max_tokens: int = DEFAULT_MAX_TOKENS,
+                         temperature: float = 0.7,
+                         stop: Optional[asyncio.Event] = None,
+                         usage_callback=None,
+                         on_delta=None, on_status=None,
+                         tools: Optional[list] = None) -> dict:
+    """Run ONE assistant turn to true completion — never stop mid-answer:
+
+    1. finish_reason == "length" (max_tokens cut): automatically append a
+       continuation round asking the model to pick up mid-sentence, until it
+       finishes naturally, repeats DONE, or stops adding text (cap: rounds).
+    2. HTTP 429 rate limit: wait out the reset window (live countdown via
+       on_status), then RESUME — text already streamed is kept, the same
+       request continues (cap: MAX_RATE_WAITS per reply).
+    3. Network hiccup mid-stream: retry the request (cap: MAX_NET_RETRIES).
+
+    on_delta(delta_text, full_so_far) fires for every token;
+    on_status(text) fires while waiting/continuing, then once with "".
+    Returns {"content", "tool_calls", "aborted", "error"}.
+    """
+    out = {"content": "", "tool_calls": [], "aborted": False, "error": None}
+    base = list(messages)
+    extra: list[dict] = []          # continuation history (assistant + nudge)
+    buf = ""
+    cont_round = 0
+    rate_waits = 0
+    net_retries = 0
+    try:
+        while True:
+            reason = "stop"
+            pending_calls: list = []
+            try:
+                async for ev in groq_stream_chat(
+                        api_key=api_key, model=model, messages=base + extra,
+                        base_url=base_url, max_tokens=max_tokens,
+                        temperature=temperature, stop=stop,
+                        usage_callback=usage_callback, tools=tools):
+                    if ev[0] == "delta":
+                        buf += ev[1]
+                        out["content"] = buf
+                        if on_delta is not None:
+                            on_delta(ev[1], buf)
+                    elif ev[0] == "finish":
+                        reason = str(ev[1] or "stop")
+                    elif ev[0] == "tool_calls":
+                        pending_calls = list(ev[1])
+            except GroqError as ex:
+                if stop is not None and stop.is_set():
+                    out["aborted"] = True
+                    out["content"] = buf
+                    return out
+                if ex.kind == "rate" and rate_waits < MAX_RATE_WAITS:
+                    rate_waits += 1
+                    wait = min(ex.retry_after if ex.retry_after else 15.0,
+                               RATE_WAIT_CAP)
+                    if on_status is not None:
+                        on_status(f"Rate limit reached — waiting for the "
+                                  f"reset ({rate_waits}/{MAX_RATE_WAITS})…")
+                    aborted = await _interruptible_sleep(
+                        wait, stop, on_status,
+                        "Rate limit — the reply resumes in {n}s…")
+                    if aborted:
+                        out["aborted"] = True
+                        out["content"] = buf
+                        return out
+                    continue        # resume the SAME request
+                if ex.kind == "network" and net_retries < MAX_NET_RETRIES:
+                    net_retries += 1
+                    if on_status is not None:
+                        on_status(f"Connection hiccup — retrying "
+                                  f"({net_retries}/{MAX_NET_RETRIES})…")
+                    await asyncio.sleep(1.2 * net_retries)
+                    continue
+                out["error"] = ex
+                out["content"] = buf
+                return out
+
+            net_retries = 0          # the request itself succeeded
+            if pending_calls:
+                out["content"] = buf
+                out["tool_calls"] = pending_calls
+                return out
+            # model signalled it is done, or hit the length limit
+            if (reason == "length" and buf.strip()
+                    and cont_round < MAX_CONTINUATIONS
+                    and "DONE" not in buf[-16:]
+                    and not (stop is not None and stop.is_set())):
+                cont_round += 1
+                extra = extra + [
+                    {"role": "assistant", "content": buf},
+                    {"role": "user", "content": CONTINUE_NUDGE},
+                ]
+                if on_status is not None:
+                    on_status("Hit the length limit — continuing the answer…")
+                continue
+            return out
+    finally:
+        if on_status is not None:
+            on_status("")
 
 
 # ================================================================== UI helpers
@@ -2259,7 +2469,14 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         if group_pos in ("middle", "first"):
             bl = R_GROUP
     bubble = ft.Container(
-        content=ft.Column([body, meta_row], spacing=8),
+        content=ft.Column(
+            ([ft.Row([
+                ft.ProgressRing(width=12, height=12, stroke_width=2,
+                                color=ft.Colors.SECONDARY),
+                ft.Text(msg.status, size=TS_LABEL_SM, italic=True,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=8, tight=True)] if msg.status else []) +
+            [body, meta_row], spacing=8),
         padding=ft.Padding.all(12),
         bgcolor=(err_color or (ft.Colors.with_opacity(0.14, ACCENT) if is_user
                                else ft.Colors.SURFACE_CONTAINER if dark
@@ -2892,7 +3109,8 @@ class ChatScreen:
         # history; they'll join it when their turn comes
         history = [{"role": m.role, "content": m.content}
                    for m in self.chat.messages
-                   if m is not ai_msg and not m.error and not m.queued]
+                   if m is not ai_msg and not m.error and not m.queued
+                   and not m.local]
         buf = ""
         aborted = False
         model = prefs.model or DEFAULT_MODEL
@@ -2906,28 +3124,27 @@ class ChatScreen:
 
         try:
             api_messages = build_api_messages(prefs, self.chat.system_prompt, history)
-            async for delta in groq_stream_chat(
-                api_key=prefs.api_key,
-                model=model,
-                messages=api_messages,
+            res = await run_completion(
+                api_key=prefs.api_key, model=model, messages=api_messages,
                 base_url=prefs.base_url or GROQ_BASE,
                 max_tokens=prefs.max_tokens, temperature=prefs.temperature,
-                stop=self.stop_event,
-                usage_callback=_on_usage,
-            ):
-                buf += delta
-                ai_msg.content = buf
-                self._paint_streaming(ai_msg)
-        except GroqError as ex:
-            if ex.kind == "aborted":
-                aborted = True
-            else:
+                stop=self.stop_event, usage_callback=_on_usage,
+                on_delta=lambda d, full: (setattr(ai_msg, "content", full),
+                                          self._paint_streaming(ai_msg)),
+                on_status=lambda t: (setattr(ai_msg, "status", t),
+                                     self._paint_streaming(ai_msg)),
+            )
+            buf = res["content"]
+            ai_msg.content = buf
+            aborted = bool(res["aborted"])
+            if res["error"] is not None and not aborted:
                 ai_msg.error = True
-                ai_msg.content = f"⚠️ {ex.message}"
+                ai_msg.content = f"⚠️ {res['error'].message}"
         except Exception as ex:  # noqa: BLE001
             ai_msg.error = True
             ai_msg.content = f"⚠️ {ex}"
         finally:
+            ai_msg.status = ""
             if aborted:
                 ai_msg.content = (buf + "\n\n*(stopped)*").strip()
             elif not buf:
