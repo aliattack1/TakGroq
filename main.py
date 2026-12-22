@@ -2146,31 +2146,39 @@ def _ok_url(u: str) -> bool:
     return str(u or "").strip().lower().startswith(("http://", "https://"))
 
 
-def _http_json(url: str, timeout: float = 12.0, headers: Optional[dict] = None):
-    """GET JSON. Returns (status, parsed_obj_or_raw_text)."""
+def _http_json(url: str, timeout: float = 12.0, headers: Optional[dict] = None,
+                retry_rate_limited: bool = True):
+    """GET JSON. Returns (status, parsed_obj_or_raw_text). One polite
+    retry (after 2 s) when the free service rate-limits this IP."""
     if not _ok_url(url):
         return 0, "Only http(s) URLs are allowed."
     req = urllib.request.Request(url, headers={
         "User-Agent": f"{APP_NAME}/{APP_VERSION}",
         **(headers or {})})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read(400_000).decode("utf-8", "replace")
-            try:
-                return r.status, json.loads(raw) if raw else {}
-            except ValueError:
-                return r.status, raw
-    except urllib.error.HTTPError as e:
+    for attempt in (1, 2):
         try:
-            raw = e.read().decode("utf-8", "replace")[:400]
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read(400_000).decode("utf-8", "replace")
+                try:
+                    return r.status, json.loads(raw) if raw else {}
+                except ValueError:
+                    return r.status, raw
+        except urllib.error.HTTPError as e:
             try:
-                return e.code, json.loads(raw)
-            except ValueError:
-                return e.code, raw
-        except Exception:  # noqa: BLE001
-            return e.code, ""
-    except Exception as ex:  # noqa: BLE001
-        return 0, f"Request failed: {ex}"
+                raw = e.read().decode("utf-8", "replace")[:400]
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    obj = raw
+            except Exception:  # noqa: BLE001
+                obj = ""
+            if e.code in (429, 503) and retry_rate_limited and attempt == 1:
+                time.sleep(2.0)       # free services: wait out the window
+                continue
+            return e.code, obj
+        except Exception as ex:  # noqa: BLE001
+            return 0, f"Request failed: {ex}"
+    return 0, "Request failed."  # unreachable
 
 
 def _http_bytes(url: str, timeout: float = 20.0):
@@ -3456,18 +3464,43 @@ class _WikiSummary(Tool):
         t = str(topic or "").strip()
         if not t:
             return ToolResult.error("Which topic?")
-        url = ("https://en.wikipedia.org/api/rest_v1/page/summary/"
-               + urllib.parse.quote(t.replace(" ", "_")))
-        st, j = _http_json(url)
-        if st == 404 or not isinstance(j, dict) or j.get("type") == "https://mediawiki.org/wiki/HyperSwitch/errors/not_found":
+        title = urllib.parse.quote(t.replace(" ", "_"))
+        st, j = _http_json(
+            "https://en.wikipedia.org/api/rest_v1/page/summary/" + title)
+        if st == 200 and isinstance(j, dict) and j.get("type") == "standard":
+            extract = str(j.get("extract") or "").strip()
+            if extract:
+                return ToolResult.text(
+                    extract[:1400],
+                    url=j.get("content_urls", {}).get("desktop", {})
+                    .get("page", ""))
+        if st in (403, 429):
+            # REST endpoint blocked on this network — the action API often
+            # still answers from a different rate pool
+            st2, j2 = _http_json(
+                "https://en.wikipedia.org/w/api.php?action=query&format=json"
+                "&prop=extracts&exintro=1&explaintext=1&redirects=1&titles="
+                + title)
+            pages = ((j2 or {}).get("query", {}).get("pages", {})
+                     if isinstance(j2, dict) else {})
+            for _pid, page in pages.items():
+                extract = str(page.get("extract") or "").strip()
+                if extract:
+                    return ToolResult.text(extract[:1400],
+                                           url="https://en.wikipedia.org/wiki/" + title)
+            if st == 403:
+                return ToolResult.error("Wikipedia is blocking this "
+                                        "network right now — try again "
+                                        "later.")
+        if st == 404 or (isinstance(j, dict) and
+                         j.get("type", "").endswith("not_found")):
             return ToolResult.error(f"No Wikipedia article named '{t}'.")
         if st != 200:
             return ToolResult.error(f"Wikipedia said HTTP {st}.")
-        extract = str(j.get("extract") or "").strip()
+        extract = str((j or {}).get("extract") or "").strip() if isinstance(j, dict) else ""
         if not extract:
             return ToolResult.error(f"No summary for '{t}'.")
-        return ToolResult.text(extract[:1400], url=j.get("content_urls", {})
-                               .get("desktop", {}).get("page", ""))
+        return ToolResult.text(extract[:1400])
 
 
 class WikipediaPlugin(Plugin):

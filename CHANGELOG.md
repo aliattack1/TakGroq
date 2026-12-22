@@ -1,5 +1,44 @@
 # TakGroq — Changelog
 
+## v1.7.0 — 20 new plugins (25 total)
+
+Every tool below is available to the model as a function call, with the
+same permission gate, tool cards and Settings → Plugins toggles as v1.6.
+
+### Files & personal data
+- **Notes** — persistent notes shared across every chat (add/list/search/delete).
+- **To-do list** — add, finish, reopen, clear; shared across chats.
+- **Reminders** — "remind me at 18:30" becomes a scheduled message in this
+  chat, powered by the app's existing scheduler (catch-up on launch).
+
+### Knowledge & web
+- **Weather** (wttr.in), **Wikipedia** (search + summaries, REST with
+  action-API fallback), **Dictionary** (definitions/phonetics/synonyms),
+  **Translate** (~30 languages), **News** (Google News RSS, off by default),
+  **Maps & places** (OpenStreetMap geocoding, off by default),
+  **HTTP tester** (raw requests — GET safe, others need confirmation, off
+  by default).
+
+### Utilities
+- **Time & dates** (now, timezone conversion, date_diff, countdown),
+  **Calculator & units** (safe AST evaluator + unit conversions),
+  **Text utilities** (stats/case/lines/base64/URL/JSON), **Random & dice**,
+  **Passwords** (generator/passphrase/strength), **Colors**
+  (convert/WCAG contrast/palettes), **QR codes** (PNG in the workspace,
+  rendered by the Files sheet), **URL shortener** (is.gd).
+
+### Money
+- **Currency** (live ECB rates), **Crypto prices** (CoinGecko, off by
+  default).
+
+### Framework polish
+- Device plugin grew `storage_stats` and `usage_stats`.
+- `_http_json` politely retries once on 429/503; Wikipedia 403/429 falls
+  back to the action API with honest error messages.
+- Files sheet previews PNG/JPG images (QR codes render inline).
+- 14 new unit-test groups (96 total), all screens still msgpack-safe.
+
+## v1.6.0 — Tools & plugins: the agent upgrade
 ## v1.6.0 — Tools & plugins: the agent upgrade
 
 ### Never stop mid-answer (finish engine)
