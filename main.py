@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -2117,6 +2117,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     actions_menu = ft.PopupMenuButton(
         icon=ft.Icons.MORE_VERT, icon_size=16,
         icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="Message actions",
         items=menu_items,
     )
 
@@ -2142,7 +2143,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     meta_row = ft.Row(
         controls=[_fmt_ts(msg.ts) and ft.Container(
             content=ft.Text(_fmt_ts(msg.ts), size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
-            padding=ft.Padding.symmetric(horizontal=6, vertical=4),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
         ) or _SKIP] + chips + ([speak_btn] if speak_btn is not None else []) + [actions_menu],
         spacing=8, run_spacing=4, wrap=True,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -3030,19 +3031,38 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
         chat_title = chat.title if chat is not None else "(deleted chat)"
         overdue = ((not sch.done) and (not sch.expired) and sch.enabled
                    and sch.next_run() <= time.time())
-        status_color = (ft.Colors.ERROR if overdue else
-                        ft.Colors.ON_SURFACE_VARIANT if sch.enabled else
-                        ft.Colors.OUTLINE)
+        # status chip: color-coded pill instead of a bare text label
         if sch.done:
-            status_text = "sent ✓"
+            _chip = ("sent", ft.Icons.CHECK_CIRCLE_ROUNDED, "green")
         elif sch.expired:
-            status_text = "missed — expired ✓"
+            _chip = ("missed", ft.Icons.EVENT_BUSY, "muted")
         elif overdue:
-            status_text = "overdue — will send now"
+            _chip = ("overdue — will send now", ft.Icons.ERROR_OUTLINE_ROUNDED, "error")
         elif not sch.enabled:
-            status_text = "paused"
+            _chip = ("paused", ft.Icons.PAUSE_CIRCLE_ROUNDED, "muted")
         else:
-            status_text = fmt_next_run(sch.next_run())
+            _chip = (fmt_next_run(sch.next_run()), ft.Icons.SCHEDULE_ROUNDED, "accent")
+        if _chip[2] == "green":
+            fg = "#86EFAC" if dark else "#047857"
+            bg = ft.Colors.with_opacity(0.16, "#34D399")
+        elif _chip[2] == "error":
+            fg = ft.Colors.ERROR
+            bg = ft.Colors.with_opacity(0.14, ft.Colors.ERROR)
+        elif _chip[2] == "accent":
+            fg = ft.Colors.SECONDARY
+            bg = ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY)
+        else:
+            fg = ft.Colors.ON_SURFACE_VARIANT
+            bg = ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)
+        status_chip = ft.Container(
+            content=ft.Row([
+                ft.Icon(_chip[1], size=12, color=fg),
+                ft.Text(_chip[0], size=TS_LABEL_SM, color=fg,
+                        weight=ft.FontWeight.W_500),
+            ], spacing=4),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+            bgcolor=bg, border_radius=R_FULL,
+        )
         return ft.Container(
             padding=ft.Padding.all(16),
             bgcolor=(ft.Colors.SURFACE_CONTAINER if dark
@@ -3072,7 +3092,7 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
                                     overflow=ft.TextOverflow.ELLIPSIS),
                 ),
                 ft.Row([
-                    ft.Text(status_text, size=11, color=status_color),
+                    status_chip,
                     ft.Container(expand=True),
                     *([] if sch.done else [
                         ft.TextButton(content=ft.Text("Run now", size=12),
@@ -3441,6 +3461,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
 
             return ft.PopupMenuButton(
                 icon=ft.Icons.MORE_VERT, icon_color=ft.Colors.ON_SURFACE_VARIANT,
+                tooltip="Chat actions",
                 items=[
                     ft.PopupMenuItem(icon=ft.Icons.CHECKLIST, content=ft.Text("Select"),
                                      on_click=lambda e: _select()),
@@ -3772,17 +3793,30 @@ def build_onboarding(app: "TakApp") -> ft.Control:
             page.update()
 
     accent = ACCENT if dark else ACCENT_DARK
+    _benefit = lambda icon, text: ft.Row([   # noqa: E731  (local helper)
+        ft.Icon(icon, size=16, color=ft.Colors.SECONDARY),
+        ft.Text(text, size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT),
+    ], spacing=8)
     return ft.SafeArea(
         expand=True,
         content=ft.Container(
             expand=True, alignment=ft.Alignment.CENTER,
             padding=ft.Padding.all(24),
             content=ft.Column([
-                ft.Container(height=24),
-                ft.Icon(ft.Icons.AUTO_AWESOME, size=64, color=accent),
+                ft.Container(  # hero: app icon in a tonal circle
+                    width=96, height=96, alignment=ft.Alignment.CENTER,
+                    bgcolor=ft.Colors.with_opacity(0.12, ACCENT if dark else ACCENT_DARK),
+                    border_radius=R_FULL,
+                    content=ft.Icon(ft.Icons.AUTO_AWESOME, size=48, color=accent),
+                ),
                 ft.Text(APP_NAME, size=32, weight=ft.FontWeight.W_700),
                 ft.Text("Chat with the fastest AI models — on your phone, with your own Groq key.",
                         size=TS_BODY_LG, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER),
+                ft.Container(height=8),
+                # what you get — three concrete promises, not marketing filler
+                _benefit(ft.Icons.BOLT, "Groq's ultra-fast models, streamed live"),
+                _benefit(ft.Icons.KEY, "Your own API key — no account needed"),
+                _benefit(ft.Icons.PHONE_IPHONE, "Chats stay on this phone"),
                 ft.Container(height=16),
                 ft.Container(
                     content=ft.Column([
@@ -3804,7 +3838,7 @@ def build_onboarding(app: "TakApp") -> ft.Control:
                 ft.Row([ring,
                         ft.FilledButton(
                             content=ft.Text("Start chatting", weight=ft.FontWeight.W_600),
-                            icon=ft.Icons.ROCKET_LAUNCH,
+                            icon=ft.Icons.ROCKET_LAUNCH, expand=True,
                             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
                             on_click=lambda e: asyncio.ensure_future(_check()))],
                        alignment=ft.MainAxisAlignment.CENTER, spacing=12),
@@ -3868,7 +3902,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                            color=ft.Colors.with_opacity(0.6, ft.Colors.ON_SURFACE_VARIANT),
                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)]
                   if _cur_desc() else []),
-            ], spacing=1, expand=True, tight=True),
+            ], spacing=2, expand=True, tight=True),
             ft.IconButton(
                 icon=ft.Icons.REFRESH, tooltip="Refresh model list",
                 icon_color=accent, icon_size=20,
@@ -4198,11 +4232,17 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             shown, pct = 0, 0.0
             right = (f"{used:,} used · {remaining:,} left" if remaining
                      else f"{used:,} used")
+        # threshold color: comfortable → accent, warm (>70%) → amber,
+        # critical (>90%) → error (the bar mirrors the number, instantly)
+        if pct > 0.9:
+            color = ft.Colors.ERROR
+        elif pct > 0.7:
+            color = "#F59E0B"
         return ft.Column([
             ft.Row([
-                ft.Text(label, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Text(label, size=TS_BODY_SM, color=ft.Colors.ON_SURFACE_VARIANT),
                 ft.Container(expand=True),
-                ft.Text(right, size=12, weight=ft.FontWeight.W_600),
+                ft.Text(right, size=TS_BODY_SM, weight=ft.FontWeight.W_600),
             ], spacing=4),
             ft.ProgressBar(value=pct, height=6, color=color,
                            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.OUTLINE)),
@@ -4339,7 +4379,19 @@ class TakApp:
         self._models_loading: bool = False  # v1.4: model list fetch in flight
 
         page.title = f"{APP_NAME} {APP_VERSION}"
+        try:
+            page.on_resize = self._on_resize
+        except Exception:  # noqa: BLE001
+            pass
         self.apply_theme()
+
+    def _on_resize(self, e) -> None:
+        """Viewport crossed the wide-column threshold → relayout."""
+        if self.view in ("chats", "chat", "settings", "schedules", "search"):
+            try:
+                self._render()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------ theme
     @property
@@ -4895,7 +4947,7 @@ class TakApp:
                                    color=ft.Colors.ON_SURFACE_VARIANT,
                                    max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)]
                           if desc else []),
-                    ], spacing=1, expand=True, tight=True),
+                    ], spacing=2, expand=True, tight=True),
                     star_btn,
                 ], spacing=12),
                 padding=ft.Padding.symmetric(horizontal=12, vertical=4),
@@ -5016,21 +5068,41 @@ class TakApp:
         page.show_dialog(dlg)
 
     # ------------------------------------------------------------ render
+    MAX_COLUMN_DP = 720   # tablets/desktop: keep the app column phone-like
+
+    def _wrap_wide(self, content: ft.Control) -> ft.Control:
+        """Phone-first: on viewports wider than MAX_COLUMN_DP the app keeps
+        a centered, readable column instead of stretching lines edge to edge."""
+        try:
+            vw = self.page.width or 412
+        except Exception:  # noqa: BLE001
+            vw = 412
+        if vw <= self.MAX_COLUMN_DP + 24:
+            return content
+        gutter = (vw - self.MAX_COLUMN_DP) / 2
+        return ft.Row(
+            controls=[ft.Container(width=gutter),
+                      ft.Container(width=self.MAX_COLUMN_DP, content=content),
+                      ft.Container(width=gutter)],
+            spacing=0, expand=True,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+
     def _render(self) -> None:
         prefs = self.prefs
         if not prefs.onboarded or not prefs.api_key:
             self.page.clean() if hasattr(self.page, "clean") else None
             self.page.controls = []
-            self.page.add(build_onboarding(self))
+            self.page.add(self._wrap_wide(build_onboarding(self)))
             self.page.update()
             return
         self.page.controls = []
         if self.view == "settings":
-            self.page.add(build_settings_page(self))
+            self.page.add(self._wrap_wide(build_settings_page(self)))
         elif self.view == "schedules":
-            self.page.add(build_schedules_page(self))
+            self.page.add(self._wrap_wide(build_schedules_page(self)))
         elif self.view == "search":
-            self.page.add(build_search_page(self))
+            self.page.add(self._wrap_wide(build_search_page(self)))
         elif self.view == "chat" and self.chat_screen is not None:
             cs = self.chat_screen
             # queue banner: visible only when messages are waiting
@@ -5108,7 +5180,7 @@ class TakApp:
                                       on_click=lambda e: cs.close_find()),
                     ], spacing=4),
                 )
-            self.page.add(ft.SafeArea(
+            self.page.add(self._wrap_wide(ft.SafeArea(
                 expand=True,
                 # NO Stack: flet-web's raster skipped the whole Stack content
                 # at portrait widths (message list painted empty while the
@@ -5134,9 +5206,9 @@ class TakApp:
                         ], spacing=2, tight=True),
                     ),
                 ], spacing=0, expand=True),
-            ))
+            )))
         else:
-            self.page.add(build_chats_page(self))
+            self.page.add(self._wrap_wide(build_chats_page(self)))
         self.page.update()
 
     def _chat_appbar(self) -> ft.AppBar:
@@ -5210,6 +5282,7 @@ class TakApp:
             return ft.PopupMenuButton(
                 icon=ft.Icons.MORE_VERT,
                 icon_color=ft.Colors.ON_SURFACE,
+                tooltip="Chat menu",
                 items=[
                     ft.PopupMenuItem(icon=ft.Icons.TUNE, content=ft.Text("Chat system prompt"),
                                      on_click=lambda e: asyncio.ensure_future(_sys_prompt())),

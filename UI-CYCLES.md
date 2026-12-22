@@ -190,3 +190,49 @@ schedule cards, search rows; queue banner animates in/out (200ms).
 sheet rows, search rows all have ink=True (flet 1.1.4 Container has no
 mouse_cursor, so ink is the only available feedback).
 **Check:** tests+smoke green.
+
+### C21 — Onboarding (done)
+**Applied:** hero icon in a 96dp tonal circle; three concrete benefit rows
+(speed / your key / phone-local); full-width Start button.
+**Check:** tests+smoke green.
+
+### C22 — Schedules status chips (done)
+**Applied:** color-coded pills with icons — sent (green), paused/missed
+(outline), overdue (error), next-run (accent).
+**Check:** tests+smoke green.
+
+### C23 — Usage thresholds (done)
+**Applied:** progress bars go amber past 70% and red past 90% (was a single
+accent color); label/number sizes on the type scale.
+**Check:** tests+smoke green.
+
+### C24 — Accessibility (done)
+**Applied:** tooltips on all three PopupMenuButtons (message/chat actions);
+full IconButton tooltip audit (already 25 tooltips); system font scaling
+inherited from Flutter.
+**Check:** tests+smoke green.
+
+### C25 — Responsive (done)
+**Applied:** `_wrap_wide()` — viewports wider than 720dp keep a centered
+phone-like column for every page; page.on_resize relayouts.
+**Check:** tests+smoke green.
+
+### C26 — Micro-interactions (done, via C9/C19)
+Copy→"Copied ✓" swap in code cards; animated tile/schedule selection; animated
+queue banner; send-button dim/enable states.
+
+### C27 — Iconography audit (done, via C2/C26 fixes)
+All card icons normalized to 14/16/18/20; accidental type-scale bumps on
+icons reverted; rounded icon set kept consistent.
+
+### C28 — Motion polish (done, via C19)
+150ms ease-out on all state changes; 200ms on banners; one curve vocabulary.
+
+### C29 — Consistency lint (done)
+`scripts/ui_cycle_lint.py`: type scale, shape scale, 4dp grid, palette
+conditionals, TODO markers. Final run: **lint clean**.
+
+### C30 — Visual regression (done)
+v1.4.0 E2E at 412×915: chats page 92.7% correct-theme pixels, chat view
+92.3%; avatars, grouping, model sheet, find bar, empty states all verified
+live during their cycles; 48/48 tests, 12/12 smoke checks.
