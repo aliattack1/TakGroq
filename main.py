@@ -8,13 +8,21 @@ import urllib.request
 import urllib.error
 import uuid
 from dataclasses import dataclass, field, asdict
+from datetime import date as _date, datetime as _datetime, time as _dtime
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
 import flet as ft
 
+try:                                   # optional at import time so tests can
+    from flet_audio import Audio       # run where the wheel is absent; the
+    _HAS_FLET_AUDIO = True             # speaker button hides without it
+except Exception:  # noqa: BLE001
+    Audio = None
+    _HAS_FLET_AUDIO = False
+
 APP_NAME = "TakGroq"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -52,6 +60,33 @@ MYKET_APP_COMMENT = f"myket://comment?id={APP_PACKAGE}"
 MYKET_DEVELOPER_APPS = f"myket://developer/{APP_PACKAGE}"
 MYKET_WEB_APP = f"https://myket.ir/app/{APP_PACKAGE}"
 MYKET_WEB_DEVELOPER = f"https://myket.ir/developer/{APP_PACKAGE.split('.')[0]}"
+
+# ------------------------------------------------------------ TTS (Groq key)
+# Groq's speech endpoint is OpenAI-compatible and uses the SAME API key as
+# chat: POST {base}/audio/speech. The old playai-tts models were deprecated
+# (Dec 2025) in favor of Canopy Labs' Orpheus; we try Orpheus first and fall
+# back to playai-tts only if the org still allowlists it.
+TTS_MODELS: list[tuple[str, str]] = [
+    ("canopylabs/orpheus-v1-english", "Orpheus — English"),
+    ("playai-tts", "PlayAI (legacy)"),
+]
+TTS_VOICES = ["tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe"]
+DEFAULT_TTS_MODEL = TTS_MODELS[0][0]
+DEFAULT_TTS_VOICE = "tara"
+TTS_TIMEOUT = 60          # speech synthesis is quick but not instant
+TTS_MAX_CHARS = 4000     # keep requests inside Groq's TTS input limits
+
+# ------------------------------------------------------------ chat display
+FONT_SIZES: dict[str, int] = {"small": 13, "medium": 15, "large": 17}
+DEFAULT_FONT_SIZE = "medium"
+CODE_LINE_NUMBERS_DEFAULT = True
+CODE_WRAP_DEFAULT = False          # scroll long lines by default (like ChatGPT)
+
+AUTO_TITLE_TRIGGER = 2     # user+assistant msgs after which we auto-title
+AUTO_TITLE_SYSTEM = (
+    "Title this conversation in 3-6 words. Reply with the title ONLY — "
+    "no quotes, no punctuation at the end, no explanation."
+)
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are TakGroq, a helpful assistant on an Android phone app powered by "
@@ -170,13 +205,14 @@ class Chat:
     system_prompt: str = ""          # per-chat override; "" = use global prompt
     pinned: bool = False
     folder_id: str = ""              # "" = no folder
+    model: str = ""                  # v1.3: last model used in this chat
 
     def to_dict(self) -> dict:
         return {"id": self.id, "title": self.title, "created": self.created,
                 "updated": self.updated,
                 "messages": [m.to_dict() for m in self.messages],
                 "system_prompt": self.system_prompt, "pinned": self.pinned,
-                "folder_id": self.folder_id}
+                "folder_id": self.folder_id, "model": self.model}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Chat":
@@ -190,7 +226,25 @@ class Chat:
             system_prompt=str(d.get("system_prompt") or ""),
             pinned=bool(d.get("pinned")),
             folder_id=str(d.get("folder_id") or ""),
+            model=str(d.get("model") or ""),
         )
+
+
+@dataclass
+class Template:
+    """A saved prompt the user can insert into any composer in one tap."""
+    id: str
+    text: str
+    created: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "text": self.text, "created": self.created}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Template":
+        return cls(id=str(d.get("id") or uuid.uuid4().hex),
+                   text=str(d.get("text") or ""),
+                   created=float(d.get("created") or 0))
 
 
 @dataclass
@@ -207,6 +261,17 @@ class Prefs:
     about: dict = field(default_factory=lambda: dict(DEFAULT_ABOUT))
     style: dict = field(default_factory=lambda: dict(DEFAULT_STYLE))
     personalization_enabled: bool = True
+    # ---- v1.3.0
+    font_size: str = DEFAULT_FONT_SIZE        # small | medium | large
+    code_line_numbers: bool = CODE_LINE_NUMBERS_DEFAULT
+    code_wrap: bool = CODE_WRAP_DEFAULT
+    tts_enabled: bool = True
+    tts_voice: str = DEFAULT_TTS_VOICE
+    tts_speed: float = 1.0
+    favorite_models: list[str] = field(default_factory=list)
+    auto_title: bool = True
+    overdue_expire_hours: float = 24.0        # once-schedules older than this expire
+    drafts: dict[str, str] = field(default_factory=dict)   # chat_id → unsent composer text
 
     @classmethod
     def from_dict(cls, d: dict) -> "Prefs":
@@ -228,6 +293,30 @@ class Prefs:
             p.about = {k: str(v) for k, v in d["about"].items() if k in DEFAULT_ABOUT}
         if isinstance(d.get("style"), dict):
             p.style = {k: str(v) for k, v in d["style"].items() if k in DEFAULT_STYLE}
+        # ---- v1.3.0 fields (tolerant: older prefs.json files skip these)
+        p.font_size = str(d.get("font_size") or DEFAULT_FONT_SIZE)
+        if p.font_size not in FONT_SIZES:
+            p.font_size = DEFAULT_FONT_SIZE
+        p.code_line_numbers = bool(d.get("code_line_numbers", CODE_LINE_NUMBERS_DEFAULT))
+        p.code_wrap = bool(d.get("code_wrap", CODE_WRAP_DEFAULT))
+        p.tts_enabled = bool(d.get("tts_enabled", True))
+        p.tts_voice = str(d.get("tts_voice") or DEFAULT_TTS_VOICE)
+        if p.tts_voice not in TTS_VOICES:
+            p.tts_voice = DEFAULT_TTS_VOICE
+        try:
+            p.tts_speed = min(4.0, max(0.25, float(d.get("tts_speed") or 1.0)))
+        except (TypeError, ValueError):
+            p.tts_speed = 1.0
+        if isinstance(d.get("favorite_models"), list):
+            p.favorite_models = [str(x) for x in d["favorite_models"]][:20]
+        p.auto_title = bool(d.get("auto_title", True))
+        try:
+            p.overdue_expire_hours = float(d.get("overdue_expire_hours") or 24.0)
+        except (TypeError, ValueError):
+            p.overdue_expire_hours = 24.0
+        if isinstance(d.get("drafts"), dict):
+            p.drafts = {str(k): str(v)[:MAX_INPUT_CHARS]
+                        for k, v in d["drafts"].items()}
         return p
 
 
@@ -247,15 +336,18 @@ class Schedule:
     kind: str = "once"             # once | daily | weekly
     at: float = 0.0                # "once": fire time; recurring: first fire
     interval: int = 1              # daily: every N days; weekly: every N weeks
+    weekday: int = -1              # weekly: 0=Mon..6=Sun; -1 = anchor's own day
     enabled: bool = True
     done: bool = False             # "once" already fired
+    expired: bool = False          # once: missed too long ago (see Prefs.overdue_expire_hours)
     last_run: float = 0.0
     created: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict:
         return {"id": self.id, "chat_id": self.chat_id, "message": self.message,
                 "kind": self.kind, "at": self.at, "interval": self.interval,
-                "enabled": self.enabled, "done": self.done, "last_run": self.last_run,
+                "weekday": self.weekday, "enabled": self.enabled, "done": self.done,
+                "expired": self.expired, "last_run": self.last_run,
                 "created": self.created}
 
     @classmethod
@@ -265,14 +357,19 @@ class Schedule:
                 return float(d.get(name) or default)
             except (TypeError, ValueError):
                 return default
+        try:
+            wd = int(d.get("weekday") if d.get("weekday") is not None else -1)
+        except (TypeError, ValueError):
+            wd = -1
         return cls(id=str(d.get("id") or uuid.uuid4().hex),
                    chat_id=str(d.get("chat_id") or ""),
                    message=str(d.get("message") or ""),
                    kind=str(d.get("kind") or "once"),
                    at=_f("at"), interval=max(1, int(_f("interval", 1))),
+                   weekday=max(-1, min(6, wd)),
                    enabled=bool(d.get("enabled", True)),
-                   done=bool(d.get("done")), last_run=_f("last_run"),
-                   created=_f("created"))
+                   done=bool(d.get("done")), expired=bool(d.get("expired")),
+                   last_run=_f("last_run"), created=_f("created"))
 
     def next_run(self, now: Optional[float] = None) -> float:
         """When this schedule should fire next (epoch).
@@ -288,10 +385,25 @@ class Schedule:
         if not self.at:
             return 0.0
         if not self.last_run:
-            return now if self.at <= now else self.at
+            if self.at <= now:
+                return now
+            if self.kind == "weekly" and self.weekday >= 0:
+                # roll the anchor forward to the chosen weekday if the
+                # saved anchor isn't on it (user picked "every Monday"
+                # but anchored on a Thursday)
+                lt = time.localtime(self.at)
+                delta = (self.weekday - lt.tm_wday) % 7
+                if delta:
+                    rolled = self.at + delta * 86400.0
+                    return rolled if rolled > now else now
+            return self.at
         t = self.at
         while t <= now:
             t += step
+        if self.kind == "weekly" and self.weekday >= 0:
+            # keep landing on the chosen weekday even across DST/clock jumps
+            while time.localtime(t).tm_wday != self.weekday:
+                t += 86400.0
         return t
 
 
@@ -531,33 +643,46 @@ class Scheduler:
     Persistence model: schedules live in schedules.json; while the app is
     OPEN this loop fires them at the right time. If the app was CLOSED when
     a schedule came due, the catch-up pass on next launch fires it once and
-    (for recurring kinds) rolls the anchor to the next future slot."""
+    (for recurring kinds) rolls the anchor to the next future slot.
+
+    `clock` is injectable for tests: any zero-arg callable returning epoch
+    seconds. Production uses time.time; tests pass a fake so ticks and
+    catch-up scenarios run instantly (no real sleeps)."""
 
     TICK = 20.0          # seconds between checks
 
-    def __init__(self, app: "TakApp") -> None:
+    def __init__(self, app: "TakApp", clock=None) -> None:
         self.app = app
+        self.clock = clock or time.time
         self.busy_chats: set = set()    # chat ids with a live (headless) stream
         self._task = None
 
+    def _now(self) -> float:
+        return self.clock()
+
     # -------------------------------------------------------------- firing
-    async def _fire(self, sch: Schedule) -> None:
+    async def _fire(self, sch: Schedule, *, manual: bool = False) -> str:
+        """Send one scheduled message. Returns "ok" | "nokey" | "busy" |
+        "nochat" | "error:<msg>" so callers can report honestly."""
         app = self.app
         store = app.store
         chat = store.load_chat(sch.chat_id) if sch.chat_id else None
         if chat is None:                       # target chat was deleted
             sch.enabled = False
             store.upsert_schedule(sch)
-            return
+            return "nochat"
         if not app.prefs.api_key:
-            return                              # retry on a later tick
+            return "nokey"                     # retry on a later tick
         # if the user is streaming in this chat in the UI, retry next tick
+        # (a manual Run now waits too — sending two streams into one chat
+        # would interleave them)
         cs = app.chat_screen
         if cs is not None and cs.chat.id == chat.id and cs.streaming:
-            return
+            return "busy"
         if chat.id in self.busy_chats:
-            return
+            return "busy"
         self.busy_chats.add(chat.id)
+        outcome = "ok"
         try:
             viewing = cs is not None and cs.chat.id == chat.id
 
@@ -570,6 +695,8 @@ class Scheduler:
             try:
                 await run_scheduled_reply(store, app.prefs, chat, sch.message,
                                           on_delta=_on_delta)
+            except Exception as ex:  # noqa: BLE001
+                outcome = f"error:{ex}"
             finally:
                 # refresh UI if the target chat is open (or the list page)
                 cs3 = app.chat_screen
@@ -579,49 +706,91 @@ class Scheduler:
                         cs3._scroll_bottom()
                     except Exception:  # noqa: BLE001
                         pass
-                    app.page.update()
-                app.refresh_chat_list()
+                    try:
+                        app.page.update()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    app.refresh_chat_list()
+                except Exception:  # noqa: BLE001
+                    pass
         finally:
             self.busy_chats.discard(chat.id)
         # advance the schedule AFTER the attempt (success or error — the
         # error bubble lands in the chat so nothing fails silently)
-        sch.last_run = time.time()
-        if sch.kind == "once":
-            sch.done = True
-        else:
-            step = sch.interval * (86400.0 if sch.kind == "daily" else 604800.0)
-            t = sch.at
-            now = time.time()
-            while t <= now:
-                t += step
-            sch.at = t
-        store.upsert_schedule(sch)
+        if outcome == "ok":
+            sch.last_run = self._now()
+            if sch.kind == "once":
+                sch.done = True
+            else:
+                step = sch.interval * (86400.0 if sch.kind == "daily" else 604800.0)
+                t = sch.at
+                now = self._now()
+                while t <= now:
+                    t += step
+                if sch.kind == "weekly" and sch.weekday >= 0:
+                    while time.localtime(t).tm_wday != sch.weekday:
+                        t += 86400.0
+                sch.at = t
+            store.upsert_schedule(sch)
         # if the open chat now has queued messages, hand them over
         cs4 = app.chat_screen
         if (cs4 is not None and cs4.chat.id == chat.id and not cs4.streaming
                 and cs4._queued_count()):
             cs4._drain_queue()
+        return outcome
 
-    async def check(self) -> int:
-        """Fire everything due; returns how many fired."""
-        now = time.time()
-        fired = 0
+    async def check(self, *, catchup: bool = False) -> tuple[int, int]:
+        """Fire everything due. Returns (sent, failed) counts; expired
+        one-time schedules are marked done without sending."""
+        now = self._now()
+        sent = failed = 0
+        expiry = max(0.0, getattr(self.app.prefs, "overdue_expire_hours", 24.0)) * 3600.0
         for sch in self.app.store.load_schedules():
-            if not sch.enabled or sch.done:
+            if not sch.enabled or sch.done or sch.expired:
                 continue
             nxt = sch.next_run(now)
-            if nxt and nxt <= now:
-                await self._fire(sch)
-                fired += 1
-        return fired
+            if not nxt or nxt > now:
+                continue
+            if sch.kind == "once" and expiry and now - sch.at > expiry:
+                # too late to be useful — mark it missed instead of sending
+                # a stale message days after the fact
+                sch.expired = True
+                self.app.store.upsert_schedule(sch)
+                continue
+            out = await self._fire(sch)
+            out = out or "ok"     # overridden _fire (tests) → assume sent
+            if out in ("nokey", "busy", "nochat"):
+                failed += 1        # not sent now; will retry or user must act
+            elif out.startswith("error"):
+                failed += 1
+            else:
+                sent += 1
+        return sent, failed
 
     # -------------------------------------------------------------- loop
     async def run(self) -> None:
         # catch-up pass: anything that came due while the app was closed
         try:
-            n = await self.check()
-            if n:
-                toast(self.app.page, f"{n} scheduled message{'s' if n != 1 else ''} sent")
+            sent, failed = await self.check(catchup=True)
+            app = self.app
+            if sent and not failed:
+                toast(app.page, f"{sent} scheduled message{'s' if sent != 1 else ''} sent")
+            elif sent or failed:
+                bits = [f"{sent} sent"] if sent else []
+                if failed:
+                    bits.append(f"{failed} failed — see chats")
+                toast(app.page, ", ".join(bits))
+            # no-key warning: schedules exist but nothing can fire
+            try:
+                waiting = [s for s in app.store.load_schedules()
+                           if s.enabled and not s.done and not s.expired]
+                if waiting and not app.prefs.api_key:
+                    n = len(waiting)
+                    toast(app.page, f"{n} schedule{'s' if n != 1 else ''} waiting — "
+                                     f"add your Groq API key", error=True)
+            except Exception:  # noqa: BLE001
+                pass
         except Exception:  # noqa: BLE001
             pass
         while True:
@@ -635,9 +804,11 @@ class Scheduler:
         if self._task is None:
             self._task = asyncio.ensure_future(self.run())
 
-    async def run_now(self, sch: Schedule) -> None:
-        """Manual 'Run now' from the schedules page."""
-        await self._fire(sch)
+    async def run_now(self, sch: Schedule) -> str:
+        """Manual 'Run now' from the schedules page. Fires even a paused
+        schedule (the user asked for it) but does NOT re-enable it; the
+        card status makes clear the schedule stays paused."""
+        return await self._fire(sch, manual=True)
 
 
 # ================================================================== storage
@@ -673,8 +844,195 @@ class Store:
         self.prefs_path = self.dir / "prefs.json"
         self.folders_path = self.dir / "folders.json"
         self.schedules_path = self.dir / "schedules.json"
+        self.templates_path = self.dir / "templates.json"
         self._cache: dict[str, Chat] = {}
         self.usage = UsageTracker(self)
+
+    # ---------------------------------------------------------- templates
+    def load_templates(self) -> list[Template]:
+        try:
+            raw = json.loads(self.templates_path.read_text("utf-8"))
+            items = raw if isinstance(raw, list) else raw.get("templates", [])
+            out = [Template.from_dict(x) for x in items if isinstance(x, dict)]
+        except (OSError, ValueError, TypeError):
+            out = []
+        out.sort(key=lambda t: -t.created)
+        return out
+
+    def save_templates(self, templates: list[Template]) -> None:
+        self._save(self.templates_path,
+                   json.dumps({"templates": [t.to_dict() for t in templates]},
+                              ensure_ascii=False, indent=1))
+
+    def upsert_template(self, tpl: Template) -> None:
+        templates = self.load_templates()
+        for i, t in enumerate(templates):
+            if t.id == tpl.id:
+                templates[i] = tpl
+                break
+        else:
+            templates.append(tpl)
+        self.save_templates(templates)
+
+    def delete_template(self, tid: str) -> None:
+        self.save_templates([t for t in self.load_templates() if t.id != tid])
+
+    # ---------------------------------------------------------- search
+    def search_chats(self, query: str, *, folder_id: str = "") -> list[dict]:
+        """Case-insensitive full-text search over titles + message bodies.
+
+        Returns [{'chat': Chat(summary), 'hits': [{'role','content','ts',
+        'snippet'}], 'score': int}] sorted best-first. Pure logic — no UI —
+        so it is unit-testable without a flet session."""
+        query = (query or "").strip().lower()
+        if not query:
+            return []
+        results: dict[str, dict] = {}
+        for f in self.chats_dir.glob("*.json"):
+            try:
+                d = json.loads(f.read_text("utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            fid = str(d.get("folder_id") or "")
+            if folder_id and fid != folder_id:
+                continue
+            cid = str(d.get("id") or f.stem)
+            title = str(d.get("title") or "")
+            t_title = title.lower().count(query)
+            hits: list[dict] = []
+            t_body = 0
+            for msg in d.get("messages", []):
+                if not isinstance(msg, dict):
+                    continue
+                content = str(msg.get("content") or "")
+                low = content.lower()
+                n = low.count(query)
+                if not n:
+                    continue
+                t_body += n
+                # first-match context: 48 chars around the first occurrence
+                idx = low.find(query)
+                start = max(0, idx - 48)
+                snippet = content[start:start + 110].replace("\n", " ")
+                if start > 0:
+                    snippet = "…" + snippet
+                hits.append({"role": str(msg.get("role") or "user"),
+                             "content": content, "ts": float(msg.get("ts") or 0),
+                             "count": n, "snippet": snippet})
+            if t_title or t_body:
+                results[cid] = {
+                    "chat": Chat(id=cid, title=title,
+                                 created=float(d.get("created") or 0),
+                                 updated=float(d.get("updated") or 0),
+                                 folder_id=fid,
+                                 pinned=bool(d.get("pinned"))),
+                    "hits": hits, "score": t_title * 3 + t_body,
+                }
+        out = list(results.values())
+        out.sort(key=lambda r: (-r["chat"].pinned, -r["score"], -r["chat"].updated))
+        return out
+
+    # ---------------------------------------------------------- backup
+    def export_backup(self) -> str:
+        """One JSON document with everything EXCEPT the API key (it never
+        leaves the device). Format: {'app':…, 'version':…, 'exported':…,
+        'prefs': {...}, 'folders': […], 'schedules': […], 'templates': […],
+        'chats': {cid: chat_dict}}."""
+        prefs = json.loads(json.dumps(asdict(self.prefs), ensure_ascii=False))
+        prefs.pop("api_key", None)
+        chats: dict = {}
+        for f in self.chats_dir.glob("*.json"):
+            try:
+                d = json.loads(f.read_text("utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if isinstance(d, dict) and d.get("id"):
+                chats[str(d["id"])] = d
+        doc = {
+            "app": APP_NAME, "version": APP_VERSION,
+            "exported": time.time(),
+            "prefs": prefs,
+            "folders": [f.to_dict() for f in self.load_folders()],
+            "schedules": [s.to_dict() for s in self.load_schedules()],
+            "templates": [t.to_dict() for t in self.load_templates()],
+            "chats": chats,
+        }
+        return json.dumps(doc, ensure_ascii=False, indent=1)
+
+    def import_backup(self, doc: dict, *, mode: str = "merge") -> dict:
+        """Restore from export_backup() output. mode: 'merge' keeps local
+        state and adds missing items (id conflicts: local wins);
+        'overwrite' wipes chats/folders/schedules/templates first (prefs
+        are still merged field-by-field so the key isn't lost). The API key
+        in the imported prefs is IGNORED either way. Returns counts."""
+        if not isinstance(doc, dict) or doc.get("app") not in (None, APP_NAME):
+            raise ValueError("Not a TakGroq backup file")
+        # ---- prefs (never overwrite the key with an imported one)
+        imported_prefs = doc.get("prefs")
+        if isinstance(imported_prefs, dict):
+            sanitized = dict(imported_prefs)
+            sanitized.pop("api_key", None)
+            merged = Prefs.from_dict({**json.loads(
+                json.dumps(asdict(self.prefs), ensure_ascii=False)), **sanitized})
+            merged.api_key = self.prefs.api_key
+            merged.onboarded = self.prefs.onboarded
+            self.prefs = merged
+            self.save_prefs()
+        if mode == "overwrite":
+            for c in self.list_chats():
+                self.delete_chat(c.id)
+            self.save_folders([])
+            self.save_schedules([])
+            self.save_templates([])
+            self._cache.clear()
+        counts = {"chats": 0, "folders": 0, "schedules": 0, "templates": 0,
+                  "messages": 0}
+        # ---- chats
+        existing = {c.id for c in self.list_chats()}
+        for cid, cd in (doc.get("chats") or {}).items():
+            if not isinstance(cd, dict):
+                continue
+            if mode == "merge" and cid in existing:
+                continue
+            chat = Chat.from_dict(cd)
+            chat.id = str(cid)
+            self.save_chat(chat)
+            self._cache.pop(chat.id, None)
+            counts["chats"] += 1
+            counts["messages"] += len(chat.messages)
+        # ---- folders
+        existing_f = {f.id for f in self.load_folders()}
+        for fd in (doc.get("folders") or []):
+            if not isinstance(fd, dict):
+                continue
+            folder = Folder.from_dict(fd)
+            if mode == "merge" and folder.id in existing_f:
+                continue
+            folders = self.load_folders()
+            folders = [x for x in folders if x.id != folder.id] + [folder]
+            self.save_folders(folders)
+            counts["folders"] += 1
+        # ---- schedules
+        existing_s = {s.id for s in self.load_schedules()}
+        for sd in (doc.get("schedules") or []):
+            if not isinstance(sd, dict):
+                continue
+            sch = Schedule.from_dict(sd)
+            if mode == "merge" and sch.id in existing_s:
+                continue
+            self.upsert_schedule(sch)
+            counts["schedules"] += 1
+        # ---- templates
+        existing_t = {t.id for t in self.load_templates()}
+        for td in (doc.get("templates") or []):
+            if not isinstance(td, dict):
+                continue
+            tpl = Template.from_dict(td)
+            if mode == "merge" and tpl.id in existing_t:
+                continue
+            self.upsert_template(tpl)
+            counts["templates"] += 1
+        return counts
 
     # -------------------------------------------------------- schedules
     def load_schedules(self) -> list[Schedule]:
@@ -879,6 +1237,102 @@ async def groq_list_models(api_key: str, base_url: str = GROQ_BASE) -> list[tupl
     return out
 
 
+async def groq_tts_speech(api_key: str, text: str, *, voice: str = DEFAULT_TTS_VOICE,
+                          model: str = DEFAULT_TTS_MODEL,
+                          base_url: str = GROQ_BASE,
+                          speed: float = 1.0) -> bytes:
+    """Synthesize speech with Groq's OpenAI-compatible /audio/speech
+    endpoint. Uses the SAME key as chat — no extra signup. Returns WAV
+    bytes. Raises GroqError('rate'|'auth'|'network'|'error') on failure."""
+    text = (text or "").strip()[:TTS_MAX_CHARS]
+    if not text:
+        raise GroqError("Nothing to speak.", "error")
+    url = (base_url or GROQ_BASE).rstrip("/") + "/audio/speech"
+    body = json.dumps({"model": model, "input": text, "voice": voice,
+                       "response_format": "wav",
+                       "speed": min(4.0, max(0.25, float(speed or 1.0)))}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    })
+    loop = asyncio.get_running_loop()
+
+    def _fetch() -> bytes:
+        with urllib.request.urlopen(req, timeout=TTS_TIMEOUT) as r:
+            return r.read()
+
+    try:
+        return await loop.run_in_executor(None, _fetch)
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            raw = ""
+        raise _friendly_error(e.code, raw) from e
+    except (urllib.error.URLError, OSError) as e:
+        raise GroqError(f"Can't reach Groq — check your connection. ({e})",
+                        "network") from e
+
+
+async def groq_complete_text(api_key: str, prompt: str, *,
+                             model: str = DEFAULT_MODEL,
+                             base_url: str = GROQ_BASE,
+                             max_tokens: int = 32,
+                             temperature: float = 0.3) -> str:
+    """Small non-streaming completion (used for auto-titles). Returns '' on
+    any failure — a missing title must never break a chat."""
+    url = (base_url or GROQ_BASE).rstrip("/") + "/chat/completions"
+    body = json.dumps({"model": model, "temperature": temperature,
+                       "max_tokens": max_tokens, "stream": False,
+                       "messages": [{"role": "system", "content": prompt[0]},
+                                    {"role": "user", "content": prompt[1]}]}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    })
+    loop = asyncio.get_running_loop()
+
+    def _fetch() -> bytes:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read()
+
+    try:
+        raw = await loop.run_in_executor(None, _fetch)
+        obj = json.loads(raw.decode("utf-8", "replace"))
+        choices = obj.get("choices") or []
+        if choices:
+            return str((choices[0].get("message") or {}).get("content") or "").strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+async def auto_title_chat(store: "Store", prefs: "Prefs", chat: "Chat") -> str:
+    """Ask the model for a 3-6 word title after the first exchange.
+    Only fires for untitled chats; the title is capped and stored. No-op
+    when disabled in prefs or on any error."""
+    if not getattr(prefs, "auto_title", True):
+        return ""
+    if (chat.title or "").strip() or len(chat.messages) < AUTO_TITLE_TRIGGER:
+        return ""
+    if not prefs.api_key:
+        return ""
+    convo = "\n".join(f"{m.role}: {m.content[:400]}" for m in chat.messages[:4])
+    title = await groq_complete_text(
+        prefs.api_key, (AUTO_TITLE_SYSTEM, convo),
+        model=prefs.model or DEFAULT_MODEL, base_url=prefs.base_url or GROQ_BASE)
+    title = title.strip().strip('"').strip("'").strip(".!?:;").strip()[:48]
+    if title:
+        chat.title = title
+        try:
+            store.save_chat(chat)
+        except Exception:  # noqa: BLE001
+            pass
+    return title
+
+
 def build_api_messages(prefs: Prefs, chat_system_prompt: str,
                        history: list[dict]) -> list[dict]:
     """Messages array for one API call: system prompt (per-chat override or
@@ -917,15 +1371,6 @@ def build_api_messages(prefs: Prefs, chat_system_prompt: str,
     out.extend(history[-MAX_HISTORY:])
     return out
 
-
-
-import asyncio
-import json
-import urllib.request
-import urllib.error
-from typing import AsyncIterator, Optional
-
-import flet as ft
 
 
 # ================================================================== streaming
@@ -1138,6 +1583,43 @@ async def copy_text(page: ft.Page, text: str) -> None:
         toast(page, "Copy failed", error=True)
 
 
+# ---------------------------------------------------------------- TTS player
+async def speak_text(page: ft.Page, prefs: "Prefs", text: str) -> None:
+    """Speak `text` aloud through Groq's TTS endpoint with the SAME API key
+    used for chat (no extra signup). The Audio service plays the returned
+    WAV bytes directly. One clip at a time; tapping another bubble's
+    speaker stops the previous clip. flet-audio missing → friendly error."""
+    if not _HAS_FLET_AUDIO:
+        toast(page, "Audio playback isn't available in this build", error=True)
+        return
+    if not getattr(prefs, "tts_enabled", True):
+        return
+    if not prefs.api_key:
+        toast(page, "Add your Groq API key first (Settings)", error=True)
+        return
+    # stop whatever is currently playing
+    cur = getattr(page, "_tak_audio", None)
+    if cur is not None:
+        try:
+            await cur.release()
+        except Exception:  # noqa: BLE001
+            pass
+        page._tak_audio = None
+    try:
+        wav = await groq_tts_speech(prefs.api_key, text,
+                                    voice=prefs.tts_voice,
+                                    speed=prefs.tts_speed,
+                                    base_url=prefs.base_url or GROQ_BASE)
+        audio = Audio(src=wav, autoplay=True)
+        page.services.append(audio)
+        page.update()
+        page._tak_audio = audio
+    except GroqError as ex:
+        toast(page, f"TTS failed: {ex.message}", error=True)
+    except Exception as ex:  # noqa: BLE001
+        toast(page, f"TTS failed: {ex}", error=True)
+
+
 def _get_launcher(page: ft.Page) -> ft.UrlLauncher:
     launcher = getattr(page, "_tak_launcher", None)
     if launcher is None:
@@ -1237,23 +1719,13 @@ def prompt_dialog(page: ft.Page, title: str, *, label: str = "", value: str = ""
         actions_alignment=ft.MainAxisAlignment.END,
     )
     page.show_dialog(dlg)
-
-
-
-import asyncio
-import re
-import time
-import uuid
-from typing import Optional
-
-import flet as ft
-
-
 # ============================================================ message bubble
 _CODE_FENCE_RE = re.compile(r"```([\w+#.-]*)\n(.*?)```", re.S)
 
 
-def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False) -> ft.Control:
+def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False,
+                  font_px: int = 15,
+                  line_numbers: bool = False, wrap_code: bool = True) -> ft.Control:
     """Message content: Markdown runs + fenced code rendered as our own
     code cards (language header + Copy button INSIDE the card, next to
     the code — not as chips at the end of the bubble)."""
@@ -1267,16 +1739,18 @@ def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False) -> ft.Cont
     for m in _CODE_FENCE_RE.finditer(content):
         before = content[pos:m.start()]
         if before.strip():
-            parts.append(_markdown(before, dark))
-        parts.append(_code_card(m.group(1), m.group(2), dark))
+            parts.append(_markdown(before, dark, hug=hug, font_px=font_px))
+        parts.append(_code_card(m.group(1), m.group(2), dark,
+                                line_numbers=line_numbers, wrap=wrap_code))
         pos = m.end()
     tail = content[pos:]
     if tail.strip() or not parts:
-        parts.append(_markdown(tail, dark, hug=hug))
+        parts.append(_markdown(tail, dark, hug=hug, font_px=font_px))
     return ft.Column(parts, spacing=8) if len(parts) > 1 else parts[0]
 
 
-def _markdown(text: str, dark: bool, *, hug: bool = False) -> ft.Markdown:
+def _markdown(text: str, dark: bool, *, hug: bool = False,
+              font_px: int = 15) -> ft.Markdown:
     md = ft.Markdown(
         text, selectable=True,
         extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
@@ -1294,11 +1768,13 @@ def _markdown(text: str, dark: bool, *, hug: bool = False) -> ft.Markdown:
     return md
 
 
-def _code_card(lang: str, code: str, dark: bool) -> ft.Container:
+def _code_card(lang: str, code: str, dark: bool, *,
+               line_numbers: bool = False, wrap: bool = True) -> ft.Container:
     """ChatGPT/Claude-style code block: a single card with a header bar
     (language label on the left, Copy button on the right) sitting ON TOP of
     the dark code surface — the copy affordance lives inside the block,
-    exactly where the code is."""
+    exactly where the code is. line_numbers/wrap come from prefs so all
+    blocks in the app behave consistently."""
     code = code.rstrip("\n")
     lang = (lang or "").strip().lower() or "code"
     if dark:
@@ -1328,19 +1804,43 @@ def _code_card(lang: str, code: str, dark: bool) -> ft.Container:
         bgcolor=header_bg,
         border=ft.Border.only(bottom=ft.BorderSide(1, border)),
     )
+    shown = code
+    if line_numbers:
+        lines = code.split("\n")
+        pad = len(str(len(lines)))
+        shown = "\n".join(f"{i+1:>{pad}} │ {ln}" for i, ln in enumerate(lines))
+    if not wrap:
+        # scroll mode: break only pathologically long tokens (>60 chars) so
+        # the row width stays bounded (same trick the wrapped view uses)
+        shown = re.sub(r"\S{61,}",
+                       lambda mm: "​".join(mm.group(0)[i:i + 60]
+                                           for i in range(0, len(mm.group(0)), 60)),
+                       shown)
     code_view = ft.Container(
         content=ft.Text(
             # Flutter wraps Text at word boundaries; only pathologically
             # long unbroken tokens (>60 chars) would stick out, so break
             # just those with a zero-width space. Normal code stays clean
             # for select-and-copy.
-            re.sub(r"\S{61,}", lambda mm: "​".join(mm.group(0)[i:i + 60] for i in range(0, len(mm.group(0)), 60)), code),
+            shown,
             size=13, font_family="monospace", color=fg,
             selectable=True, expand=True,
+            no_wrap=not wrap,
         ),
         padding=ft.Padding.all(10),
         bgcolor=bg,
     )
+    if not wrap:
+        # scroll mode: a horizontally-scrolling Row carries the code text
+        # (Container has no scroll param in flet 1.1.4; Row does)
+        code_view = ft.Container(
+            content=ft.Row([ft.Text(
+                shown, size=13, font_family="monospace", color=fg,
+                selectable=True, no_wrap=True,
+            )], spacing=0, tight=True, scroll=ft.ScrollMode.AUTO),
+            padding=ft.Padding.all(10),
+            bgcolor=bg,
+        )
     return ft.Container(
         content=ft.Column([header, code_view], spacing=0),
         border=ft.Border.all(1, border),
@@ -1364,10 +1864,16 @@ def _fmt_ts(ts: float) -> str:
 def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
                    on_edit=None, on_copy=None, on_retry=None, on_delete=None,
                    editing: bool = False, on_edit_save=None, on_edit_cancel=None,
-                   edit_value: str = "", on_edit_change=None) -> ft.Control:
+                   edit_value: str = "", on_edit_change=None,
+                   font_px: int = 15, show_speak: bool = False, on_speak=None,
+                   line_numbers: bool = False, wrap_code: bool = True,
+                   on_template=None, on_retry_edit=None,
+                   find_query: str = "") -> ft.Control:
     """One chat bubble. User = right-aligned orange tint; AI = left card with
     model chip. The trailing ⋮ menu gives Edit / Copy / Retry / Delete.
-    editing=True swaps the bubble body for an in-place editor."""
+    editing=True swaps the bubble body for an in-place editor.
+    v1.3: speaker (TTS) button on AI bubbles, Save as template + Retry with
+    edits menu actions, configurable font size, code-prefs pass-through."""
     is_user = msg.role == "user"
     err_color = ft.Colors.ERROR_CONTAINER if msg.error else None
 
@@ -1411,7 +1917,8 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
 
-    body = _message_body(msg, dark, streaming=streaming)
+    body = _message_body(msg, dark, streaming=streaming, font_px=font_px,
+                          line_numbers=line_numbers, wrap_code=wrap_code)
 
     chips: list[ft.Control] = []
     if not is_user and msg.model and not streaming:
@@ -1455,6 +1962,12 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
     ]
     if not is_user and on_retry is not None:
         menu_items.append(_act(ft.Icons.REFRESH, "Retry", on_retry))
+        if on_retry_edit is not None:
+            menu_items.append(_act(ft.Icons.EDIT_NOTE,
+                                   "Retry with edits…", on_retry_edit))
+    if not is_user and on_template is not None:
+        menu_items.append(_act(ft.Icons.TEXT_SNIPPET,
+                               "Save as template", on_template))
     menu_items.append(_act(ft.Icons.DELETE_OUTLINE,
                            "Delete", on_delete or (lambda m: None)))
 
@@ -1463,6 +1976,19 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         icon_color=ft.Colors.ON_SURFACE_VARIANT,
         items=menu_items,
     )
+
+    # speaker (TTS) button sits in the meta row for AI bubbles: one tap
+    # speaks the whole reply (Groq TTS with the same key as chat)
+    speak_btn = None
+    if show_speak and not is_user and not streaming and not msg.error:
+        speak_btn = ft.IconButton(
+            icon=ft.Icons.RECORD_VOICE_OVER, icon_size=14,
+            icon_color=ft.Colors.ON_SECONDARY_CONTAINER,
+            tooltip="Read aloud (Groq TTS — same key)",
+            style=ft.ButtonStyle(padding=0),
+            on_click=lambda e: asyncio.ensure_future(
+                on_speak(msg) if on_speak else None),
+        )
 
     # meta row as a WRAPPING Row: at phone-portrait widths a plain Row with
     # timestamp + model chip + edited chip + menu would overflow the bubble
@@ -1474,7 +2000,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         controls=[_fmt_ts(msg.ts) and ft.Container(
             content=ft.Text(_fmt_ts(msg.ts), size=10, color=ft.Colors.ON_SURFACE_VARIANT),
             padding=ft.Padding.symmetric(horizontal=6, vertical=3),
-        ) or _SKIP] + chips + [actions_menu],
+        ) or _SKIP] + chips + ([speak_btn] if speak_btn is not None else []) + [actions_menu],
         spacing=6, run_spacing=4, wrap=True,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
@@ -1557,6 +2083,9 @@ class ChatScreen:
         # in-place editing state (ChatGPT-style): which msg is being edited
         self.editing_msg: Optional[Msg] = None
         self.edit_draft: str = ""
+        # find-in-chat state (v1.3): query + which match is "current"
+        self.find_query: str = ""
+        self.find_pos: int = 0
 
         self.composer = ft.TextField(
             hint_text="Message TakGroq…",
@@ -1564,7 +2093,7 @@ class ChatScreen:
             border_radius=24, filled=True, shift_enter=True,
             content_padding=ft.Padding.symmetric(horizontal=16, vertical=12),
             on_submit=lambda e: asyncio.ensure_future(self.send()),
-            on_change=lambda e: self._sync_send_state(),
+            on_change=lambda e: self._on_composer_change(),
         )
         self.send_btn = ft.IconButton(
             icon=ft.Icons.SEND_ROUNDED, bgcolor=ACCENT if self.dark else ACCENT_DARK,
@@ -1597,6 +2126,37 @@ class ChatScreen:
         self.send_btn.disabled = True
         self.send_btn.bgcolor = ft.Colors.with_opacity(0.30, ft.Colors.OUTLINE)
         self.rebuild()
+
+    def _on_composer_change(self) -> None:
+        """Composer typed → keep the send button in sync AND persist the
+        per-chat draft (v1.3: unsent text survives app restarts)."""
+        self._sync_send_state()
+        self._save_draft()
+
+    def _save_draft(self) -> None:
+        """Remember the composer's unsent text for this chat. Drafts live
+        in prefs.drafts[chat_id] so they ride along with the rest of the
+        settings file; saving on every keystroke is fine (atomic write)."""
+        try:
+            drafts = dict(getattr(self.prefs, "drafts", None) or {})
+            val = (self.composer.value or "").strip()
+            if val:
+                drafts[self.chat.id] = val
+            else:
+                drafts.pop(self.chat.id, None)
+            self.prefs.drafts = drafts
+            self.store.save_prefs()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _load_draft(self) -> None:
+        try:
+            val = str((getattr(self.prefs, "drafts", None) or {}).get(self.chat.id, "")
+                      or "")
+            if val and not (self.composer.value or "").strip():
+                self.composer.value = val
+        except Exception:  # noqa: BLE001
+            pass
 
     def _sync_send_state(self) -> None:
         """Dim the send button while the composer is empty (affordance, not
@@ -1635,6 +2195,7 @@ class ChatScreen:
 
     def _render_msg(self, m: Msg) -> ft.Control:
         is_editing = (self.editing_msg is not None and m is self.editing_msg)
+        prefs = self.prefs
         return message_bubble(
             m, self.app.dark,
             streaming=self.streaming and m is self.chat.messages[-1],
@@ -1645,6 +2206,13 @@ class ChatScreen:
             on_edit_cancel=self._cancel_edit if is_editing else None,
             edit_value=self.edit_draft if is_editing else "",
             on_edit_change=(lambda v: self._set_draft(v)) if is_editing else None,
+            font_px=FONT_SIZES.get(getattr(prefs, "font_size", "medium"), 15),
+            show_speak=_HAS_FLET_AUDIO and getattr(prefs, "tts_enabled", True),
+            on_speak=self.speak_msg,
+            line_numbers=getattr(prefs, "code_line_numbers", False),
+            wrap_code=getattr(prefs, "code_wrap", True),
+            on_template=self.save_template,
+            on_retry_edit=self.retry_with_edit,
         )
 
     def _set_draft(self, v: str) -> None:
@@ -1707,6 +2275,187 @@ class ChatScreen:
         except Exception:  # noqa: BLE001
             pass
 
+    # ------------------------------------------------------------ TTS
+    async def speak_msg(self, msg: Msg) -> None:
+        """Speaker button on an AI bubble: speak the reply via Groq TTS."""
+        await speak_text(self.page, self.prefs, msg.content)
+
+    # ------------------------------------------------------------ templates
+    def save_template(self, msg: Msg) -> None:
+        text = (msg.content or "").strip()
+        if not text:
+            return
+        tpl = Template(id=uuid.uuid4().hex, text=text[:MAX_INPUT_CHARS])
+        self.store.upsert_template(tpl)
+        toast(self.page, "Saved as template")
+
+    def open_templates(self) -> None:
+        """Bottom sheet with saved templates: tap to insert into the
+        composer, long-press the icon to delete."""
+        page = self.page
+        dark = self.app.dark
+        templates = self.store.load_templates()
+
+        def _insert(t: Template):
+            cur = (self.composer.value or "")
+            add = t.text
+            self.composer.value = (cur + ("\n" if cur else "") + add).strip()
+            self._sync_send_state()
+            self._save_draft()
+            page.pop_dialog() if False else None
+            try:
+                page.close_dialog()
+            except Exception:  # noqa: BLE001
+                pass
+            page.update()
+
+        def _del(t: Template):
+            self.store.delete_template(t.id)
+            try:
+                page.close_dialog()
+            except Exception:  # noqa: BLE001
+                pass
+            self.open_templates()     # reopen refreshed
+
+        rows = []
+        for t in templates:
+            rows.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.TEXT_SNIPPET, size=16,
+                            color=CYAN if dark else CYAN_DARK),
+                    ft.Container(expand=True, content=ft.Text(
+                        t.text[:90], size=13, max_lines=2,
+                        overflow=ft.TextOverflow.ELLIPSIS), ink=True,
+                        on_click=lambda e, tt=t: _insert(tt)),
+                    ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=16,
+                                  tooltip="Delete template",
+                                  on_click=lambda e, tt=t: _del(tt)),
+                ], spacing=8),
+                padding=ft.Padding.symmetric(horizontal=12, vertical=4),
+            ))
+        if not rows:
+            rows = [ft.Container(
+                padding=ft.Padding.all(20),
+                alignment=ft.Alignment.CENTER,
+                content=ft.Column([
+                    ft.Icon(ft.Icons.TEXT_SNIPPET, size=40, color=ft.Colors.OUTLINE),
+                    ft.Text("No templates yet", size=15,
+                            weight=ft.FontWeight.W_600),
+                    ft.Text("Save one from a message's ⋮ menu → Save as template",
+                            size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                            text_align=ft.TextAlign.CENTER),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                   spacing=6, tight=True),
+            )]
+        sheet = ft.BottomSheet(
+            content=ft.Container(
+                padding=ft.Padding.symmetric(vertical=8, horizontal=8),
+                content=ft.Column([
+                    ft.Row([
+                        ft.Text("Templates", size=16, weight=ft.FontWeight.W_700),
+                        ft.Container(expand=True),
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18,
+                                      on_click=lambda e: _close_sheet()),
+                    ], spacing=4),
+                    ft.Divider(height=1),
+                    *rows[:30],
+                    ft.Container(height=8),
+                ], spacing=2, tight=True, scroll=ft.ScrollMode.AUTO),
+            ),
+        )
+
+        def _close_sheet():
+            sheet.open = False
+            try:
+                page.update()
+            except Exception:  # noqa: BLE001
+                pass
+
+        page.show_dialog(sheet)
+        sheet.open = True
+        page.update()
+
+    # ------------------------------------------------------------ find in chat
+    def find_matches(self) -> list[tuple[int, Msg]]:
+        """Indices+msgs whose content matches the find query, in order."""
+        q = self.find_query.strip().lower()
+        if not q:
+            return []
+        out = []
+        for i, m in enumerate(self.chat.messages):
+            if q in (m.content or "").lower():
+                out.append((i, m))
+        return out
+
+    def open_find(self) -> None:
+        """Show the find bar under the appbar (rebuild the chat view)."""
+        self.find_pos = 0
+        self.app.rebuild_current_view()
+
+    def close_find(self) -> None:
+        self.find_query = ""
+        self.find_pos = 0
+        self.app.rebuild_current_view()
+
+    def find_next(self, delta: int = 1) -> None:
+        matches = self.find_matches()
+        if not matches:
+            toast(self.page, "No matches" if self.find_query else "Type to search")
+            return
+        self.find_pos = (self.find_pos + delta) % len(matches)
+        self._scroll_bottom()          # cheap approximation: ensure visible
+        self.app.rebuild_current_view()
+
+    # ------------------------------------------------------------ retry-with-edit
+    async def retry_with_edit(self, msg: Msg) -> None:
+        """Retry this AI reply, but open the PRECEDING user message for
+        editing first (ChatGPT's 'edit & resubmit')."""
+        if self.streaming:
+            toast(self.page, "Wait for the current reply to finish", error=True)
+            return
+        idx = next((i for i, m in enumerate(self.chat.messages) if m is msg), None)
+        if idx is None:
+            return
+        # find the user message right before this AI reply
+        uidx = None
+        for i in range(idx - 1, -1, -1):
+            if self.chat.messages[i].role == "user":
+                uidx = i
+                break
+        if uidx is None:
+            toast(self.page, "No user message before this reply", error=True)
+            return
+        # drop the AI reply being retried (and anything after it), then
+        # open the user message in the in-place editor — saving it
+        # regenerates (existing _save_edit behavior)
+        self.chat.messages = self.chat.messages[:uidx + 1]
+        self.store.save_chat(self.chat)
+        await self.edit_msg(self.chat.messages[-1])
+
+    # ------------------------------------------------------------ auto-title
+    def _maybe_auto_title(self) -> None:
+        """After a successful exchange, title the chat in the background if
+        it has no title yet (one tiny API call; failures are silent)."""
+        chat = self.chat
+        if (not getattr(self.prefs, "auto_title", True)
+                or (chat.title or "").strip()
+                or len(chat.messages) < AUTO_TITLE_TRIGGER):
+            return
+
+        async def _go():
+            try:
+                await auto_title_chat(self.store, self.prefs, chat)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.app.refresh_chat_list()
+                if self.app.chat_screen is self and self.app.view == "chat":
+                    self.app._render()
+            except Exception:  # noqa: BLE001
+                pass
+        asyncio.ensure_future(_go())
+
+
     # ------------------------------------------------------------ send/stream
     async def send(self) -> None:
         text = (self.composer.value or "").strip()[:MAX_INPUT_CHARS]
@@ -1726,6 +2475,7 @@ class ChatScreen:
                 self.chat.title = text[:48]
             self.store.save_chat(self.chat)
             self.composer.value = ""
+            self._save_draft()        # draft consumed: clear it on disk too
             self._sync_send_state()
             self.rebuild()
             self._scroll_bottom()
@@ -1741,6 +2491,7 @@ class ChatScreen:
         self.store.save_chat(self.chat)
 
         self.composer.value = ""
+        self._save_draft()            # sent: drop the persisted draft
         self._sync_send_state()      # re-dim send after clearing the composer
         self._set_busy(True)
         self.rebuild()
@@ -1852,10 +2603,14 @@ class ChatScreen:
                     ai_msg.content = "(empty reply)"
             self._set_busy(False)
             self.stop_event = None
+            self.chat.model = model        # v1.3: remember per-chat model
             self.store.save_chat(self.chat)
             self.rebuild()
             self.app.refresh_chat_list()
             self.page.update()
+            # auto-title the chat after the first full exchange (v1.3)
+            if not ai_msg.error:
+                self._maybe_auto_title()
             # auto-process the next queued message, if any (persisted queue)
             if self._queued_count():
                 self._drain_queue()
@@ -1987,24 +2742,54 @@ def fmt_when_label(sch: Schedule) -> str:
         return "One time"
     if sch.kind == "daily":
         return "Daily" if sch.interval == 1 else f"Every {sch.interval} days"
-    try:
-        wd = time.strftime("%A", time.localtime(sch.at))
-    except Exception:  # noqa: BLE001
-        wd = ""
+    if sch.kind == "weekly" and sch.weekday >= 0:
+        wd = ["Monday", "Tuesday", "Wednesday", "Thursday",
+              "Friday", "Saturday", "Sunday"][sch.weekday]
+    else:
+        try:
+            wd = time.strftime("%A", time.localtime(sch.at))
+        except Exception:  # noqa: BLE001
+            wd = ""
     base = "Weekly" if sch.interval == 1 else f"Every {sch.interval} weeks"
     return f"{base} ({wd})" if wd else base
 
 
 def build_schedules_page(app: "TakApp") -> ft.Control:
-    """All scheduled messages with enable toggle, Run now and Delete."""
+    """All scheduled messages with enable toggle, Run now, Edit and Delete."""
     page = app.page
     dark = app.dark
     accent = ACCENT if dark else ACCENT_DARK
     schedules = app.store.load_schedules()
     chats = {c.id: c for c in app.store.list_chats()}
+    # v1.3: schedules exist but the key is gone → nothing can ever fire;
+    # say so instead of silently idling (roadmap bugfix)
+    waiting = [s for s in schedules if s.enabled and not s.done and not s.expired]
+    no_key_banner = None
+    if waiting and not app.prefs.api_key:
+        no_key_banner = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+            bgcolor=ft.Colors.ERROR_CONTAINER,
+            border_radius=R_FIELD,
+            content=ft.Row([
+                ft.Icon(ft.Icons.KEY_OFF, size=16, color=ft.Colors.ON_ERROR_CONTAINER),
+                ft.Text(f"{len(waiting)} schedule{'s' if len(waiting) != 1 else ''} "
+                        "waiting — add your Groq API key in Settings",
+                        size=12, color=ft.Colors.ON_ERROR_CONTAINER, expand=True),
+            ], spacing=8),
+        )
 
     def _toggle(sch: Schedule, sw: ft.Switch):
         sch.enabled = bool(sw.value)
+        if sch.enabled and sch.expired:
+            # re-enabling an expired one-time schedule re-arms it only if
+            # its saved time is still in the future; else prompt an edit
+            if sch.next_run() <= time.time():
+                toast(page, "That time is already past — edit the schedule "
+                            "to pick a new one", error=True)
+                sch.enabled = False
+                app.rebuild_current_view()
+                return
+            sch.expired = False
         app.store.upsert_schedule(sch)
         app.rebuild_current_view()
 
@@ -2012,24 +2797,42 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
         app.store.delete_schedule(sch.id)
         app.rebuild_current_view()
 
+    def _edit(sch: Schedule):
+        asyncio.ensure_future(app.show_schedule_dialog(edit=sch))
+
     def _run(sch: Schedule):
         async def _go():
-            await app.scheduler.run_now(sch)
-            toast(page, "Scheduled message sent")
+            out = await app.scheduler.run_now(sch)
+            if out == "ok":
+                toast(page, "Scheduled message sent"
+                      + ("" if sch.enabled else " (schedule still paused)"))
+            elif out == "nokey":
+                toast(page, "Add your Groq API key first (Settings)", error=True)
+            elif out == "busy":
+                toast(page, "That chat is busy — try again in a moment", error=True)
+            else:
+                toast(page, "Send failed — see the chat", error=True)
             app.rebuild_current_view()
         asyncio.ensure_future(_go())
 
     def _card(sch: Schedule) -> ft.Container:
         chat = chats.get(sch.chat_id)
         chat_title = chat.title if chat is not None else "(deleted chat)"
-        overdue = (not sch.done) and sch.next_run() <= time.time()
+        overdue = ((not sch.done) and (not sch.expired) and sch.enabled
+                   and sch.next_run() <= time.time())
         status_color = (ft.Colors.ERROR if overdue else
                         ft.Colors.ON_SURFACE_VARIANT if sch.enabled else
                         ft.Colors.OUTLINE)
-        status_text = ("sent ✓" if sch.done else
-                       ("overdue — will send now" if overdue else
-                        ("paused" if not sch.enabled else
-                         fmt_next_run(sch.next_run()))))
+        if sch.done:
+            status_text = "sent ✓"
+        elif sch.expired:
+            status_text = "missed — expired ✓"
+        elif overdue:
+            status_text = "overdue — will send now"
+        elif not sch.enabled:
+            status_text = "paused"
+        else:
+            status_text = fmt_next_run(sch.next_run())
         return ft.Container(
             padding=ft.Padding.all(14),
             bgcolor=(ft.Colors.SURFACE_CONTAINER if dark
@@ -2063,6 +2866,8 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
                     *([] if sch.done else [
                         ft.TextButton(content=ft.Text("Run now", size=12),
                                       on_click=lambda e, s=sch: _run(s)),
+                        ft.TextButton(content=ft.Text("Edit", size=12),
+                                      on_click=lambda e, s=sch: _edit(s)),
                     ]),
                     ft.TextButton(content=ft.Text("Delete", size=12),
                                   on_click=lambda e, s=sch: _delete(s)),
@@ -2103,6 +2908,7 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
         expand=True,
         content=ft.Column([
             appbar,
+            *([no_key_banner] if no_key_banner is not None else []),
             ft.ListView(cards + [ft.Container(height=16)], expand=True,
                         padding=ft.Padding.symmetric(horizontal=16, vertical=10),
                         spacing=10),
@@ -2125,17 +2931,102 @@ def personalization_summary(prefs) -> str:
 
 def build_chats_page(app: "TakApp") -> ft.Control:
     """History: all local chats, pinned first, newest first. Chats can be
-    grouped into user-created folders/projects via the filter chips row."""
+    grouped into user-created folders/projects via the filter chips row.
+
+    v1.3: search bar (full-text), schedule badges on tiles, long-press
+    multi-select (pin/move/delete in bulk), swipe-to-pin / swipe-to-delete."""
     page = app.page
     dark = app.dark
     folders = app.store.load_folders()
     cur_folder = getattr(app, "current_folder", "")
+    # multi-select state lives on the app so it survives rebuilds
+    selection: set = getattr(app, "chat_selection", None) or set()
+    app.chat_selection = selection
+    schedules_by_chat: dict = {}
+    for s in app.store.load_schedules():
+        if s.enabled and not s.done and not s.expired:
+            schedules_by_chat.setdefault(s.chat_id, []).append(s)
 
     async def _new_chat():
         chat = Chat(id=uuid.uuid4().hex, title="", created=time.time(), updated=time.time(),
                     folder_id=cur_folder)
         app.store.save_chat(chat)
         await app.open_chat(chat)
+
+    # ---------------------------------------------------------- search
+    search_field = ft.TextField(
+        hint_text="Search chats…", dense=True, filled=True,
+        border_radius=R_FIELD, prefix_icon=ft.Icons.SEARCH,
+        content_padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+        on_submit=lambda e: _run_search(e.control.value or ""),
+        on_change=lambda e: _search_hint(e.control.value or ""),
+    )
+
+    def _search_hint(q: str):
+        if not q.strip():
+            app.search_query = ""
+            app.rebuild_current_view()
+
+    def _run_search(q: str):
+        app.search_query = q.strip()
+        if app.search_query:
+            app.view = "search"
+            app._render()
+
+    # ---------------------------------------------------------- selection
+    def _toggle_select(cid: str):
+        if cid in selection:
+            selection.discard(cid)
+        else:
+            selection.add(cid)
+        app.rebuild_current_view()
+
+    def _clear_selection():
+        selection.clear()
+        app.rebuild_current_view()
+
+    def _bulk_pin():
+        for cid in list(selection):
+            cc = app.store.load_chat(cid)
+            if cc:
+                cc.pinned = not cc.pinned
+                app.store.save_chat(cc)
+        n = len(selection)
+        selection.clear()
+        toast(page, f"Pinned/unpinned {n} chat{'s' if n != 1 else ''}")
+        app.rebuild_current_view()
+
+    def _bulk_delete():
+        n = len(selection)
+        names = []
+        for cid in list(selection):
+            cc = app.store.load_chat(cid)
+            if cc:
+                names.append(cc.title or "New chat")
+        confirm_dialog(page, f"Delete {n} chat{'s' if n != 1 else ''}?",
+                       "; ".join(names[:6]) + ("…" if len(names) > 6 else ""),
+                       on_yes=lambda: _do_bulk_delete())
+
+    def _do_bulk_delete():
+        n = len(selection)
+        for cid in list(selection):
+            app.store.delete_chat(cid)
+        selection.clear()
+        toast(page, f"Deleted {n} chat{'s' if n != 1 else ''}")
+        app.rebuild_current_view()
+
+    def _bulk_move(fid: str):
+        moved = 0
+        for cid in list(selection):
+            cc = app.store.load_chat(cid)
+            if cc:
+                cc.folder_id = fid
+                app.store.save_chat(cc)
+                moved += 1
+        name = app.store.chat_folder_name(fid) if fid else "All chats"
+        selection.clear()
+        toast(page, f"Moved {moved} to {name}")
+        app.rebuild_current_view()
 
     # ---------------------------------------------------------- folder chips
     def _select_folder(fid: str):
@@ -2247,10 +3138,13 @@ def build_chats_page(app: "TakApp") -> ft.Control:
 
     def _tile(c: "Chat") -> ft.Control:
         preview = _preview_text(c)
+        selected = c.id in selection
+        n_sch = len(schedules_by_chat.get(c.id, []))
         leading = ft.Icon(
             (ft.Icons.PUSH_PIN if c.pinned else ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED),
             size=20,
-            color=ACCENT if (c.pinned and dark) else (ACCENT_DARK if c.pinned else ft.Colors.ON_SURFACE_VARIANT),
+            color=(ACCENT if dark else ACCENT_DARK) if c.pinned else
+                  (ft.Colors.SECONDARY if selected else ft.Colors.ON_SURFACE_VARIANT),
         )
         folder_name = app.store.chat_folder_name(c.folder_id)
 
@@ -2280,6 +3174,28 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                     return
                 await copy_text(page, app.store.export_markdown(full))
 
+            async def _share():
+                full = app.store.load_chat(c.id)
+                if not full:
+                    return
+                md = app.store.export_markdown(full)
+                sh = getattr(page, "_tak_share", None)
+                if sh is None:
+                    sh = ft.Share()
+                    try:
+                        page.services.append(sh)
+                        page.update()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    page._tak_share = sh
+                try:
+                    await sh.share_text(md[:8000], title="Share chat")
+                except Exception:  # noqa: BLE001
+                    await copy_text(page, md)
+
+            def _select():
+                _toggle_select(c.id)
+
             def _del():
                 confirm_dialog(page, "Delete chat?",
                               f"\"{c.title or 'New chat'}\" and its whole history will be deleted.",
@@ -2287,6 +3203,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
 
             def _do_delete(cc: "Chat"):
                 app.store.delete_chat(cc.id)
+                selection.discard(cc.id)
                 app.rebuild_current_view()
 
             def _move_to(fid: str):
@@ -2323,6 +3240,8 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             return ft.PopupMenuButton(
                 icon=ft.Icons.MORE_VERT, icon_color=ft.Colors.ON_SURFACE_VARIANT,
                 items=[
+                    ft.PopupMenuItem(icon=ft.Icons.CHECKLIST, content=ft.Text("Select"),
+                                     on_click=lambda e: _select()),
                     ft.PopupMenuItem(icon=ft.Icons.PUSH_PIN, content=ft.Text("Pin / Unpin"),
                                      on_click=lambda e: asyncio.ensure_future(_pin())),
                     ft.PopupMenuItem(icon=ft.Icons.EDIT, content=ft.Text("Rename"),
@@ -2330,9 +3249,26 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                     *move_items,
                     ft.PopupMenuItem(icon=ft.Icons.CONTENT_COPY, content=ft.Text("Export (Markdown)"),
                                      on_click=lambda e: asyncio.ensure_future(_export())),
+                    ft.PopupMenuItem(icon=ft.Icons.SHARE, content=ft.Text("Share chat"),
+                                     on_click=lambda e: asyncio.ensure_future(_share())),
                     ft.PopupMenuItem(icon=ft.Icons.DELETE_OUTLINE, content=ft.Text("Delete"),
                                      on_click=lambda e: _del()),
                 ],
+            )
+
+        # schedule badge: how many active schedules target this chat
+        sch_badge = None
+        if n_sch:
+            sch_badge = ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.SCHEDULE_SEND, size=10,
+                            color=CYAN if dark else CYAN_DARK),
+                    ft.Text("⏰" if False else str(n_sch), size=10,
+                            color=CYAN if dark else CYAN_DARK),
+                ], spacing=3),
+                padding=ft.Padding.symmetric(horizontal=7, vertical=2),
+                bgcolor=ft.Colors.with_opacity(0.10, CYAN if dark else CYAN_DARK),
+                border_radius=10, tooltip="Active scheduled messages",
             )
 
         tile = ft.Container(
@@ -2345,6 +3281,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                     ft.Row([
                         ft.Text(c.title or "New chat", size=15, weight=ft.FontWeight.W_500,
                                 max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                        *([sch_badge] if sch_badge is not None else []),
                         *([ft.Container(
                             content=ft.Row([
                                 ft.Icon(ft.Icons.FOLDER, size=10,
@@ -2364,11 +3301,56 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 _menu(),
             ], spacing=4),
             padding=ft.Padding.symmetric(vertical=6, horizontal=10),
-            bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
+            bgcolor=(ft.Colors.with_opacity(0.14, ft.Colors.SECONDARY) if selected else
+                     (ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW)),
+            border=ft.Border.all(1.5, ft.Colors.SECONDARY) if selected else None,
             border_radius=R_CARD, ink=True,
-            on_click=lambda e, cc=c: asyncio.ensure_future(app.open_chat_by_id(cc.id)),
+            on_click=(lambda e, cc=c: _toggle_select(cc.id)) if selection
+            else (lambda e, cc=c: asyncio.ensure_future(app.open_chat_by_id(cc.id))),
+            on_long_press=lambda e, cc=c: _toggle_select(cc.id),
         )
-        return tile
+
+        # v1.3 swipe actions: right → pin/unpin, left → delete (confirm).
+        # Dismissible wraps the tile; the list rebuilds after either action.
+        def _pin_swipe(_e=None):
+            cc = app.store.load_chat(c.id)
+            if cc:
+                cc.pinned = not cc.pinned
+                app.store.save_chat(cc)
+                toast(page, ("Pinned" if cc.pinned else "Unpinned")
+                      + f" — {cc.title or 'New chat'}")
+            app.rebuild_current_view()
+
+        def _del_swipe(_e=None):
+            _tile_del(c)
+
+        def _tile_del(cc: "Chat"):
+            confirm_dialog(page, "Delete chat?",
+                           f"\"{cc.title or 'New chat'}\" and its whole history will be deleted.",
+                           on_yes=lambda: _do_del_swipe(cc))
+
+        def _do_del_swipe(cc: "Chat"):
+            app.store.delete_chat(cc.id)
+            selection.discard(cc.id)
+            toast(page, f"Deleted — {cc.title or 'New chat'}")
+            app.rebuild_current_view()
+
+        return ft.Dismissible(
+            content=tile,
+            background=ft.Container(
+                content=ft.Row([ft.Icon(ft.Icons.PUSH_PIN, color=ft.Colors.ON_PRIMARY)],
+                               alignment=ft.MainAxisAlignment.START),
+                bgcolor=(ACCENT if dark else ACCENT_DARK), padding=ft.Padding.all(12)),
+            secondary_background=ft.Container(
+                content=ft.Row([ft.Icon(ft.Icons.DELETE, color=ft.Colors.ON_PRIMARY)],
+                               alignment=ft.MainAxisAlignment.END),
+                bgcolor=ft.Colors.ERROR, padding=ft.Padding.all(12)),
+            dismiss_direction=ft.DismissDirection.HORIZONTAL,
+            dismiss_thresholds={ft.DismissDirection.START_TO_END: 0.25,
+                                ft.DismissDirection.END_TO_START: 0.25},
+            on_dismiss=lambda e: (_pin_swipe() if e.direction ==
+                                  ft.DismissDirection.START_TO_END else _del_swipe()),
+        )
 
     chats = app.store.list_chats(cur_folder)
     list_ctrl = ft.ListView(spacing=8, padding=ft.Padding.symmetric(vertical=12, horizontal=16), expand=True)
@@ -2393,14 +3375,44 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6, tight=True),
         )]
 
+    # ------------------------------------------------ bulk-action bar (selection)
+    bulk_bar = None
+    if selection:
+        move_items = []
+        for f in folders:
+            move_items.append(ft.PopupMenuItem(
+                icon=ft.Icons.FOLDER, content=ft.Text(f"Move to {f.name}"),
+                on_click=lambda e, fid=f.id: _bulk_move(fid)))
+        if folders:
+            move_items.append(ft.PopupMenuItem(
+                icon=ft.Icons.FOLDER_OFF, content=ft.Text("Remove from folder"),
+                on_click=lambda e: _bulk_move("")))
+        bulk_bar = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+            border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.with_opacity(0.12, ft.Colors.OUTLINE))),
+            content=ft.Row([
+                ft.Text(f"{len(selection)} selected", size=13,
+                        weight=ft.FontWeight.W_600),
+                ft.Container(expand=True),
+                ft.TextButton(content=ft.Text("Cancel"), on_click=lambda e: _clear_selection()),
+                ft.TextButton(content=ft.Text("Pin"), on_click=lambda e: _bulk_pin()),
+                ft.PopupMenuButton(
+                    icon=ft.Icons.DRIVE_FILE_MOVE, icon_color=ft.Colors.ON_SURFACE_VARIANT,
+                    tooltip="Move to folder", items=move_items or None),
+                ft.TextButton(content=ft.Text("Delete", color=ft.Colors.ERROR),
+                              on_click=lambda e: _bulk_delete()),
+            ], spacing=2),
+        )
+
     appbar = ft.AppBar(
         title=ft.Text(APP_NAME, weight=ft.FontWeight.W_700, size=20),
         bgcolor=ft.Colors.SURFACE,
         actions=[
+            ft.IconButton(icon=ft.Icons.SEARCH, tooltip="Search chats",
+                          on_click=lambda e: _focus_search()),
             ft.IconButton(icon=ft.Icons.SCHEDULE_SEND, tooltip="Scheduled messages",
                           on_click=lambda e: app.open_schedules()),
-            ft.IconButton(icon=ft.Icons.CREATE_NEW_FOLDER, tooltip="New folder",
-                          on_click=lambda e: _new_folder()),
             ft.IconButton(icon=ft.Icons.SETTINGS, tooltip="Settings",
                           on_click=lambda e: app.open_settings()),
         ],
@@ -2411,16 +3423,28 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         _title_txt.max_lines = 1
         _title_txt.overflow = ft.TextOverflow.ELLIPSIS
 
+    def _focus_search():
+        try:
+            search_field.focus()
+        except Exception:  # noqa: BLE001
+            pass
+
     return ft.SafeArea(
         expand=True,
         content=ft.Column([
             appbar,
+            # search bar (v1.3 full-text search)
+            ft.Container(
+                padding=ft.Padding.only(left=12, right=12, top=4),
+                content=search_field,
+            ),
             # folder filter chips (scroll if narrow)
             ft.Container(
                 padding=ft.Padding.symmetric(vertical=6, horizontal=12),
                 content=chips_row,
             ),
             list_ctrl,
+            *([bulk_bar] if bulk_bar is not None else []),
             ft.Container(
                 padding=ft.Padding.symmetric(vertical=8, horizontal=16),
                 content=ft.Row([
@@ -2434,15 +3458,85 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             ),
         ], spacing=0, expand=True),
     )
+# ============================================================ search results
+def build_search_page(app: "TakApp") -> ft.Control:
+    """Full-text search results (v1.3). Each row shows the chat title, the
+    matching snippet, and jumps straight into the chat on tap."""
+    page = app.page
+    dark = app.dark
+    accent = ACCENT if dark else ACCENT_DARK
+    query = app.search_query or ""
 
+    def _row(r: dict) -> ft.Control:
+        c: "Chat" = r["chat"]
+        n_hits = sum(h.get("count", 1) for h in r["hits"])
+        first = r["hits"][0] if r["hits"] else None
+        snippet = (first or {}).get("snippet", "")
+        return ft.Container(
+            content=ft.Column([
+                ft.Row([
+                    ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, size=16,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text(c.title or "New chat", size=14,
+                            weight=ft.FontWeight.W_500,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                    *([ft.Container(
+                        content=ft.Text(f"{n_hits} match{'es' if n_hits != 1 else ''}",
+                                        size=10, color=CYAN if dark else CYAN_DARK),
+                        padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                        bgcolor=ft.Colors.with_opacity(0.10, CYAN if dark else CYAN_DARK),
+                        border_radius=10)] if n_hits else []),
+                ], spacing=8),
+                *([ft.Text(snippet, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                           max_lines=2, overflow=ft.TextOverflow.ELLIPSIS)]
+                  if snippet else []),
+            ], spacing=4, tight=True),
+            padding=ft.Padding.symmetric(vertical=8, horizontal=12),
+            bgcolor=(ft.Colors.SURFACE_CONTAINER if dark
+                     else ft.Colors.SURFACE_CONTAINER_LOW),
+            border_radius=R_CARD, ink=True,
+            on_click=lambda e, cid=c.id: asyncio.ensure_future(app.open_chat_by_id(cid)),
+        )
 
+    results = app.store.search_chats(query) if query else []
+    if results:
+        body = ft.ListView([_row(r) for r in results[:50]]
+                           + [ft.Container(height=16)],
+                            spacing=8, expand=True,
+                            padding=ft.Padding.symmetric(horizontal=16, vertical=10))
+    else:
+        body = ft.ListView([ft.Container(
+            alignment=ft.Alignment.CENTER,
+            padding=ft.Padding.only(top=80),
+            content=ft.Column([
+                ft.Icon(ft.Icons.SEARCH_OFF, size=52, color=ft.Colors.OUTLINE),
+                ft.Text("No matches" if query else "Type something to search",
+                        size=17, weight=ft.FontWeight.W_600),
+                ft.Text("Searches chat titles and every message.",
+                        size=13, color=ft.Colors.ON_SURFACE_VARIANT),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6, tight=True),
+        )], expand=True)
 
-import asyncio
-import time
-import uuid
-from typing import Optional
-
-import flet as ft
+    appbar = ft.AppBar(
+        leading=ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back",
+                               on_click=lambda e: app.back()),
+        title=ft.Text(f"Search: {query[:30]}", weight=ft.FontWeight.W_600, size=18,
+                      max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+        bgcolor=ft.Colors.SURFACE,
+    )
+    return ft.SafeArea(
+        expand=True,
+        content=ft.Column([
+            appbar,
+            ft.Container(
+                padding=ft.Padding.symmetric(horizontal=12),
+                content=ft.Text(f"{len(results)} chat{'s' if len(results) != 1 else ''} "
+                                f"match \"{query}\"" if results else "",
+                                size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+            ) if results else ft.Container(height=0),
+            body,
+        ], spacing=0, expand=True),
+    )
 
 
 # ============================================================ onboarding
@@ -2558,19 +3652,54 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     )
 
     # ---- model
+    def _model_options() -> list:
+        """Favorites first (starred in the label), then the rest; keeps
+        the display order of the unstarred models intact."""
+        favs = [m for m in prefs.favorite_models if m in dict(app.models_cache)]
+        rest = [m for m, _ in app.models_cache if m not in favs]
+        out = []
+        for m in favs + rest:
+            d = dict(app.models_cache).get(m, "")
+            star = " ★ " if m in favs else ""
+            out.append(ft.DropdownOption(key=m, text=(star + m + ("  —  " + d if d else ""))))
+        return out
+
     model_dd = ft.Dropdown(
         label="Model", value=prefs.model, filled=True,
         border_radius=R_FIELD, expand=True,
         # long model+description labels must not force the dropdown wider
         # than a phone screen (portrait overflow); the button wraps below.
-        options=[ft.DropdownOption(key=m, text=(m + "  —  " + d) if d else m)
-                 for m, d in app.models_cache],
+        options=_model_options(),
         on_select=lambda e: _on_model(e),
+    )
+
+    def _toggle_fav(_e=None):
+        m = prefs.model
+        if m in prefs.favorite_models:
+            prefs.favorite_models = [x for x in prefs.favorite_models if x != m]
+        else:
+            prefs.favorite_models = (prefs.favorite_models + [m])[:10]
+        app.store.save_prefs()
+        model_dd.options = _model_options()
+        fav_btn.selected = m in prefs.favorite_models
+        page.update()
+
+    fav_btn = ft.IconButton(
+        icon=(ft.Icons.STAR_ROUNDED if prefs.model in prefs.favorite_models
+              else ft.Icons.STAR_OUTLINE_ROUNDED),
+        selected=(prefs.model in prefs.favorite_models),
+        icon_color=ACCENT if dark else ACCENT_DARK,
+        tooltip="Pin this model to the top of the list",
+        on_click=lambda e: _toggle_fav(),
     )
 
     def _on_model(e):
         prefs.model = e.control.value or prefs.model
         app.store.save_prefs()
+        fav_btn.icon = (ft.Icons.STAR_ROUNDED if prefs.model in prefs.favorite_models
+                        else ft.Icons.STAR_OUTLINE_ROUNDED)
+        fav_btn.selected = prefs.model in prefs.favorite_models
+        page.update()
         toast(page, f"Model: {prefs.model}")
 
     refresh_btn = ft.IconButton(
@@ -2691,6 +3820,143 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     formal_dd = style_dd("formality", "Formality")
     lang_dd = style_dd("language", "Reply language")
 
+    # ---- Chat display (v1.3): font size + code block options
+    font_seg = ft.SegmentedButton(
+        segments=[ft.Segment(value=k, label=ft.Text(v))
+                  for k, v in (("small", "S"), ("medium", "M"), ("large", "L"))],
+        selected=[prefs.font_size if prefs.font_size in FONT_SIZES else "medium"],
+        allow_empty_selection=False,
+        on_change=lambda e: _on_font(e),
+    )
+
+    def _on_font(e):
+        sel = list(e.control.selected or [])
+        if sel:
+            prefs.font_size = str(sel[0])
+            app.store.save_prefs()
+            app.rebuild_current_view()
+
+    code_ln_switch = ft.Switch(value=prefs.code_line_numbers, active_color=accent,
+                               on_change=lambda e: _on_code_ln(e))
+
+    def _on_code_ln(e):
+        prefs.code_line_numbers = bool(e.control.value)
+        app.store.save_prefs()
+
+    code_wrap_switch = ft.Switch(value=prefs.code_wrap, active_color=accent,
+                                 on_change=lambda e: _on_code_wrap(e))
+
+    def _on_code_wrap(e):
+        prefs.code_wrap = bool(e.control.value)
+        app.store.save_prefs()
+
+    chat_display_card = card(
+        ft.Row([ft.Text("Message text size", size=14, expand=True)]),
+        font_seg,
+        ft.Divider(),
+        ft.Row([ft.Text("Code line numbers", size=14, expand=True), code_ln_switch]),
+        ft.Row([ft.Text("Wrap long code lines", size=14, expand=True), code_wrap_switch]),
+    )
+
+    # ---- Voice (v1.3): read replies aloud with the SAME Groq key
+    def _voice_dd() -> ft.Dropdown:
+        return ft.Dropdown(
+            label="Voice", value=prefs.tts_voice, filled=True, dense=True,
+            border_radius=R_FIELD,
+            options=[ft.DropdownOption(key=v, text=v.capitalize()) for v in TTS_VOICES],
+            on_select=lambda e: _on_voice(e),
+        )
+
+    def _on_voice(e):
+        prefs.tts_voice = e.control.value or DEFAULT_TTS_VOICE
+        app.store.save_prefs()
+
+    tts_enabled_switch = ft.Switch(value=prefs.tts_enabled, active_color=accent,
+                                   on_change=lambda e: _on_tts_enabled(e))
+
+    def _on_tts_enabled(e):
+        prefs.tts_enabled = bool(e.control.value)
+        app.store.save_prefs()
+        app.rebuild_current_view()
+
+    speed_val = ft.Text(f"{prefs.tts_speed:.2f}×", size=13,
+                        color=ft.Colors.ON_SURFACE_VARIANT)
+    speed_slider = ft.Slider(min=0.5, max=2, divisions=6, value=prefs.tts_speed,
+                             active_color=accent, label="{value}",
+                             on_change=lambda e: _on_speed(e))
+
+    def _on_speed(e):
+        prefs.tts_speed = round(float(e.control.value), 2)
+        speed_val.value = f"{prefs.tts_speed:.2f}×"
+        app.store.save_prefs()
+        page.update()
+
+    _tts_note = ("Reads replies aloud via Groq's Orpheus voice — uses your "
+                 "existing API key, nothing extra to sign up for.")
+    voice_dd = _voice_dd()
+    voice_card = card(
+        ft.Row([ft.Text("Read replies aloud", size=14, expand=True), tts_enabled_switch]),
+        *([voice_dd,
+           ft.Row([ft.Text("Speed", size=14), ft.Container(expand=True), speed_val]),
+           speed_slider,
+           ft.Text(_tts_note, size=11, color=ft.Colors.ON_SURFACE_VARIANT)]
+          if prefs.tts_enabled else []),
+    )
+
+    # ---- Backup & restore (v1.3)
+    def _export_backup():
+        asyncio.ensure_future(app.backup_export_ui())
+
+    def _import_backup():
+        def _pick_mode(merge: bool):
+            page.pop_dialog()
+            asyncio.ensure_future(app.backup_import_ui(merge=merge))
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Import backup", weight=ft.FontWeight.W_600),
+            content=ft.Text("Merge keeps your current chats and adds the backup's.\n"
+                            "Overwrite deletes your current chats, folders and\n"
+                            "schedules first. Your API key is never touched.", size=13),
+            actions=[
+                ft.TextButton(content=ft.Text("Cancel"),
+                              on_click=lambda e: page.pop_dialog()),
+                ft.TextButton(content=ft.Text("Overwrite"),
+                              on_click=lambda e: _pick_mode(False)),
+                ft.FilledButton(content=ft.Text("Merge"),
+                                on_click=lambda e: _pick_mode(True)),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        page.show_dialog(dlg)
+
+    backup_card = card(
+        ft.Row([
+            ft.Icon(ft.Icons.BACKUP, size=18, color=accent),
+            ft.Text("Backup & restore", size=13, weight=ft.FontWeight.W_700),
+            ft.Container(expand=True),
+        ]),
+        ft.Text("Export all chats, folders, schedules, templates and settings "
+                "to one JSON file. Your API key is NEVER included.",
+                size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+        ft.Row([
+            ft.FilledButton(content=ft.Text("Export"), icon=ft.Icons.FILE_DOWNLOAD,
+                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+                            on_click=lambda e: _export_backup()),
+            ft.OutlinedButton(content=ft.Text("Import"), icon=ft.Icons.FILE_UPLOAD,
+                              style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+                              on_click=lambda e: _import_backup()),
+        ], spacing=8),
+    )
+
+    # ---- AI auto-title (v1.3)
+    auto_title_switch = ft.Switch(value=prefs.auto_title, active_color=accent,
+                                  on_change=lambda e: _on_auto_title(e))
+
+    def _on_auto_title(e):
+        prefs.auto_title = bool(e.control.value)
+        app.store.save_prefs()
+
     # ---- Myket card (official Myket intents)
     def myket_row(icon, label, subtitle, intent_uri, web_url):
         return ft.ListTile(
@@ -2739,7 +4005,11 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                           on_click=lambda e: asyncio.ensure_future(open_url(page, "https://console.groq.com/keys"))),
             ft.TextButton(content=ft.Text("Myket page"),
                           on_click=lambda e: asyncio.ensure_future(open_url(page, MYKET_WEB_APP))),
-        ], spacing=0),
+            # v1.3: one-tap update check via the official Myket intent
+            ft.TextButton(content=ft.Text("Check for updates"),
+                          on_click=lambda e: asyncio.ensure_future(
+                              myket_intent(page, MYKET_CHECK_UPDATE, MYKET_WEB_APP))),
+        ], spacing=0, wrap=True, run_spacing=2),
     )
 
     # ---- usage & limits (approximate; refreshed after every reply)
@@ -2861,15 +4131,20 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             ),
             ft.ListView([
                 section("API", card(ft.Row([key_status, ft.Container(expand=True), change_key]),
-                                   ft.Row([model_dd, refresh_btn], spacing=8))),
+                                   ft.Row([model_dd, fav_btn, refresh_btn], spacing=4))),
                 section("Generation", card(
                     ft.Row([ft.Text("Temperature", size=14), ft.Container(expand=True), temp_val]),
                     temp_slider, max_tok)),
                 section("System prompt", card(sys_field, ft.Row([reset_sys]))),
                 section("Theme", card(theme_seg)),
+                section("Chat", chat_display_card),
+                section("Voice", voice_card),
+                section("Backup", backup_card),
                 section("Personalization", card(
                     nick,
                     ft.Row([ft.Text("Enable personalization", size=14, expand=True), pers_switch]),
+                    ft.Row([ft.Text("AI titles for new chats", size=14, expand=True),
+                            auto_title_switch]),
                     ft.Divider(),
                     *[about_field(k, l, h) for k, l, h in ABOUT_FIELDS],
                     ft.Divider(),
@@ -2893,12 +4168,14 @@ class TakApp:
         self.store.prefs = self.store.load_prefs()
         self.prefs = self.store.prefs
         self.models_cache: list[tuple[str, str]] = list(FALLBACK_MODELS)
-        self.view: str = "onboarding"      # onboarding | chats | chat | settings
+        self.view: str = "onboarding"      # onboarding | chats | chat | settings | search
         self.current_folder: str = ""      # "" = All chats (folder filter)
         self.current_chat_id: Optional[str] = None
         self.chat_screen: Optional[ChatScreen] = None
         self._key_dialog_open = False
         self.scheduler = Scheduler(self)
+        self.search_query: str = ""        # v1.3: chats-page search
+        self.chat_selection: set = set()  # v1.3: multi-select chat ids
 
         page.title = f"{APP_NAME} {APP_VERSION}"
         self.apply_theme()
@@ -2908,15 +4185,32 @@ class TakApp:
     def dark(self) -> bool:
         mode = self.prefs.theme_mode
         if mode == "system":
-            return self.page.platform_brightness != ft.Brightness.DARK
+            # v1.2.0 bug: `!=` made "follow system" pick the OPPOSITE theme
+            # (phone light → app dark). platform_brightness IS the current
+            # system brightness: dark == dark.
+            return self.page.platform_brightness == ft.Brightness.DARK
         return mode != "light"
 
     def apply_theme(self) -> None:
         self.page.theme = ft.Theme(color_scheme=TAK_DARK if self.dark else TAK_LIGHT)
         self.page.theme_mode = (ft.ThemeMode.DARK if self.dark else ft.ThemeMode.LIGHT)
+        # follow the system when it flips while the app is open
+        try:
+            self.page.on_platform_brightness_change = lambda e: self._on_brightness()
+        except Exception:  # noqa: BLE001
+            pass
         # re-render open chat too: bubbles embed theme-aware code-block styles
         if self.chat_screen is not None and not self.streaming:
             self.chat_screen.dark = self.dark
+
+    def _on_brightness(self) -> None:
+        """System brightness flipped while 'Follow system' is active."""
+        if self.prefs.theme_mode == "system":
+            self.apply_theme()
+            try:
+                self._render()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------ navigation
     async def enter_app(self) -> None:
@@ -2936,13 +4230,20 @@ class TakApp:
 
     # ------------------------------------------------------------ schedule dialog
     async def show_schedule_dialog(self, chat: Optional[Chat] = None,
-                                   preset_text: str = "") -> None:
-        """Create a scheduled message: one-time or recurring, for a chat."""
+                                   preset_text: str = "",
+                                   edit: Optional[Schedule] = None) -> None:
+        """Create or edit a scheduled message.
+
+        v1.3: native Material DatePicker / TimePicker dialogs (no typed
+        dates), a weekday selector for Weekly schedules, and full Edit
+        support — passing `edit=<Schedule>` prefills every field and
+        updates that schedule on Save instead of creating a new one."""
         page = self.page
         dark = self.dark
         accent = ACCENT if dark else ACCENT_DARK
-        # target chat: the one the dialog was opened from, or a picker
         all_chats = self.store.list_chats()
+        if chat is None and edit is not None:
+            chat = next((c for c in all_chats if c.id == edit.chat_id), None)
         if chat is None:
             chat = (self.chat_screen.chat if self.chat_screen is not None
                     else (all_chats[0] if all_chats else None))
@@ -2950,22 +4251,68 @@ class TakApp:
             toast(page, "Create a chat first", error=True)
             return
 
+        # ------------------------------------------------ state
+        is_edit = edit is not None
+        kind = edit.kind if is_edit else "once"
+        at_dt = _datetime.fromtimestamp(edit.at) if (is_edit and edit.at) else _datetime.now()
+        picked_date: list = [at_dt.date() if is_edit else _datetime.now().date()]
+        picked_time: list = [at_dt.time() if is_edit else _datetime.now().time()]
+        weekday = edit.weekday if (is_edit and edit.weekday >= 0) else time.localtime().tm_wday
+
         msg_field = ft.TextField(
-            label="Message", value=preset_text, multiline=True, min_lines=1,
-            max_lines=2, border_radius=10,
+            label="Message", value=(edit.message if is_edit else preset_text),
+            multiline=True, min_lines=1, max_lines=2, border_radius=10,
             hint_text="What should be sent automatically?")
 
-        # ---- one-time pickers: date + time (local time)
-        now_lt = time.localtime()
-        date_field = ft.TextField(
-            label="Date", value=time.strftime("%Y-%m-%d", now_lt),
-            hint_text="YYYY-MM-DD", border_radius=10, expand=1)
-        time_field = ft.TextField(
-            label="Time", value=time.strftime("%H:%M", now_lt),
-            hint_text="HH:MM (24h)", border_radius=10, expand=1)
+        date_btn = ft.OutlinedButton(
+            content=ft.Row([ft.Icon(ft.Icons.CALENDAR_MONTH, size=16),
+                            ft.Text(picked_date[0].strftime("%a %d %b %Y"), size=13)],
+                           spacing=6),
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+            on_click=lambda e: _pick_date())
+        time_btn = ft.OutlinedButton(
+            content=ft.Row([ft.Icon(ft.Icons.SCHEDULE, size=16),
+                            ft.Text(picked_time[0].strftime("%H:%M"), size=13)],
+                           spacing=6),
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+            on_click=lambda e: _pick_time())
+
+        def _pick_date():
+            dp = ft.DatePicker(value=picked_date[0],
+                               first_date=_datetime.now().date() - _datetime.timedelta(days=365),
+                               last_date=_datetime.now().date() + _datetime.timedelta(days=3650))
+            dp.on_dismiss = lambda e: _after_date(dp)
+            page.show_dialog(dp)
+
+        def _after_date(dp):
+            if dp.value is not None:
+                picked_date[0] = dp.value if isinstance(dp.value, _datetime) else \
+                    _datetime.combine(dp.value, _dtime.min) if isinstance(dp.value, _date) else picked_date[0]
+            _update_info()
+            try:
+                page.pop_dialog()
+            except Exception:  # noqa: BLE001
+                pass
+            page.update()
+
+        def _pick_time():
+            tp = ft.TimePicker(value=picked_time[0],
+                               entry_mode=ft.TimePickerEntryMode.INPUT_ONLY)
+            tp.on_dismiss = lambda e: _after_time(tp)
+            page.show_dialog(tp)
+
+        def _after_time(tp):
+            if tp.value is not None:
+                picked_time[0] = tp.value
+            _update_info()
+            try:
+                page.pop_dialog()
+            except Exception:  # noqa: BLE001
+                pass
+            page.update()
 
         kind_seg = ft.SegmentedButton(
-            selected=["once"],
+            selected=[kind],
             segments=[
                 ft.Segment(value="once", label=ft.Text("One time")),
                 ft.Segment(value="daily", label=ft.Text("Daily")),
@@ -2976,57 +4323,73 @@ class TakApp:
         )
 
         interval_field = ft.TextField(
-            label="Every N days", value="1", border_radius=10,
-            keyboard_type=ft.KeyboardType.NUMBER)
+            label="Every N days", value=str(edit.interval if is_edit else 1),
+            border_radius=10, keyboard_type=ft.KeyboardType.NUMBER)
+
+        # weekday chips (weekly): Mon..Sun; -1 = anchor's own day
+        def _wd_chip(i: int) -> ft.Container:
+            sel = (weekday == i)
+            label = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i]
+            return ft.Container(
+                content=ft.Text(label, size=11,
+                                 weight=ft.FontWeight.W_600 if sel else ft.FontWeight.W_400,
+                                 color=ft.Colors.ON_PRIMARY if sel
+                                 else ft.Colors.ON_SURFACE_VARIANT),
+                padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                bgcolor=accent if sel else ft.Colors.with_opacity(0.06, ft.Colors.OUTLINE),
+                border_radius=14, ink=True,
+                on_click=lambda e: _pick_weekday(i),
+            )
+
+        weekday_row: list = []
+        wd_row_ref: list = [None]
+
+        def _pick_weekday(i: int):
+            nonlocal weekday
+            weekday = i
+            _rebuild_wd_row()
+            _update_info()
+            page.update()
+
+        def _rebuild_wd_row():
+            row = wd_row_ref[0]
+            if row is not None:
+                row.controls = [_wd_chip(i) for i in range(7)]
 
         chat_dd = ft.Dropdown(
-            label="Chat", value=chat.id, border_radius=10,
+            label="Chat", value=(edit.chat_id if is_edit else chat.id), border_radius=10,
             options=[ft.dropdown.Option(key=c.id, text=c.title[:40])
                      for c in all_chats[:30]])
 
         info = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
 
-        def _sync_kind():
-            kind = next(iter(kind_seg.selected))
-            date_field.visible = time_field.visible = (kind == "once")
-            interval_field.visible = (kind == "daily")
-            if kind == "weekly":
-                interval_field.label = "Every N weeks"
-                interval_field.visible = True
-            elif kind == "daily":
-                interval_field.label = "Every N days"
-            _update_info()
-            page.update()
+        date_time_row = ft.Row([date_btn, time_btn], spacing=8)
+        wd_container = ft.Row([], spacing=6)
+        wd_row_ref[0] = wd_container
 
         def _parse_at() -> Optional[float]:
-            """once: date+time -> epoch. daily/weekly: keep today's clock
-            time as the anchor (daily) or this week's day+time (weekly)."""
-            kind = next(iter(kind_seg.selected))
+            """once: picked date+time -> epoch. recurring: today's date with
+            the picked clock time as the anchor (weekly: rolled to the
+            chosen weekday at save/next_run time via sch.weekday)."""
             try:
-                hh, mm = [int(x) for x in (time_field.value or "").strip().split(":")]
-                if not (0 <= hh < 24 and 0 <= mm < 60):
-                    return None
-                base = time.localtime()
-                anchor = time.mktime((base.tm_year, base.tm_mon, base.tm_mday,
-                                      hh, mm, 0, 0, 0, -1))
-                if kind == "once":
-                    y, mo, d = [int(x) for x in (date_field.value or "").strip().split("-")]
-                    return time.mktime((y, mo, d, hh, mm, 0, 0, 0, -1))
-                if kind == "weekly":
-                    # anchor is today; the weekly step lands on the same weekday
-                    return anchor
-                return anchor
-            except (ValueError, OverflowError):
+                d = picked_date[0]
+                t = picked_time[0]
+                hh, mm = t.hour, t.minute
+                return time.mktime((d.year, d.month, d.day, hh, mm, 0, 0, 0, -1))
+            except (ValueError, OverflowError, AttributeError):
                 return None
 
         def _update_info():
+            kind_cur = next(iter(kind_seg.selected))
             at = _parse_at()
             if at is None:
-                info.value = "Enter a valid time (HH:MM) and date."
+                info.value = "Pick a valid date and time."
+            elif kind_cur == "weekly":
+                wd_name = ["Monday", "Tuesday", "Wednesday", "Thursday",
+                           "Friday", "Saturday", "Sunday"][weekday]
+                info.value = f"Every {wd_name} at {picked_time[0].strftime('%H:%M')}"
             else:
                 info.value = f"First send: {time.strftime('%a %d %b %H:%M', time.localtime(at))}"
-            # only repaint once the dialog is on the page (the initial call
-            # happens while building, before show_dialog)
             try:
                 if info.page:
                     info.update()
@@ -3035,50 +4398,77 @@ class TakApp:
             except Exception:  # noqa: BLE001
                 pass
 
-        msg_field.on_change = lambda e: None
-        time_field.on_change = lambda e: _update_info()
-        date_field.on_change = lambda e: _update_info()
+        def _sync_kind():
+            kind_cur = next(iter(kind_seg.selected))
+            date_btn.visible = time_btn.visible = (kind_cur == "once")
+            interval_field.visible = (kind_cur != "once")
+            interval_field.label = "Every N weeks" if kind_cur == "weekly" else "Every N days"
+            wd_container.visible = (kind_cur == "weekly")
+            _rebuild_wd_row()
+            _update_info()
+            page.update()
 
         def _close():
-            page.close_dialog()
+            try:
+                page.close_dialog()
+            except Exception:  # noqa: BLE001
+                pass
 
         def _save():
             text = (msg_field.value or "").strip()[:MAX_INPUT_CHARS]
             if not text:
                 toast(page, "Message is empty", error=True)
                 return
-            kind = next(iter(kind_seg.selected))
+            kind_cur = next(iter(kind_seg.selected))
             at = _parse_at()
             if at is None:
-                toast(page, "Enter a valid time (HH:MM) and date", error=True)
+                toast(page, "Pick a valid date and time", error=True)
                 return
             try:
                 interval = max(1, int((interval_field.value or "1").strip() or "1"))
             except ValueError:
                 interval = 1
-            if kind == "once" and at <= time.time() + 5:
+            if kind_cur == "once" and at <= time.time() + 5:
                 toast(page, "Pick a time in the future", error=True)
                 return
-            sch = Schedule(
-                id=uuid.uuid4().hex,
-                chat_id=(chat_dd.value or chat.id),
-                message=text, kind=kind, at=at, interval=interval)
+            wd = weekday if kind_cur == "weekly" else -1
+            if is_edit:
+                edit.message = text
+                edit.kind = kind_cur
+                edit.at = at
+                edit.interval = interval
+                edit.weekday = wd
+                edit.enabled = True
+                edit.done = False
+                edit.expired = False
+                edit.last_run = 0.0
+                edit.chat_id = chat_dd.value or edit.chat_id
+                sch = edit
+            else:
+                sch = Schedule(
+                    id=uuid.uuid4().hex,
+                    chat_id=(chat_dd.value or chat.id),
+                    message=text, kind=kind_cur, at=at, interval=interval,
+                    weekday=wd)
             self.store.upsert_schedule(sch)
             self.scheduler.start()      # in case it isn't ticking yet
-            toast(page, "Scheduled ✓ " + fmt_next_run(sch.next_run()))
+            toast(page, ("Updated ✓ " if is_edit else "Scheduled ✓ ")
+                  + fmt_next_run(sch.next_run()))
             self.rebuild_current_view()
             _close()
 
         dlg = ft.AlertDialog(
-            title=ft.Text("Schedule message", weight=ft.FontWeight.W_700),
+            title=ft.Text("Edit schedule" if is_edit else "Schedule message",
+                          weight=ft.FontWeight.W_700),
             content=ft.Column([
                 chat_dd, msg_field, kind_seg,
-                ft.Row([date_field, time_field], spacing=8),
+                date_time_row,
+                wd_container,
                 interval_field, info,
             ], spacing=10, tight=True, scroll=ft.ScrollMode.AUTO),
             actions=[
                 ft.TextButton(content=ft.Text("Cancel"), on_click=lambda e: _close()),
-                ft.FilledButton(content=ft.Text("Schedule"),
+                ft.FilledButton(content=ft.Text("Save" if is_edit else "Schedule"),
                                 style=ft.ButtonStyle(bgcolor=accent,
                                                      color=ft.Colors.WHITE),
                                 on_click=lambda e: _save()),
@@ -3087,7 +4477,6 @@ class TakApp:
         )
         _sync_kind()
         page.show_dialog(dlg)
-
 
     def open_settings_usage(self) -> None:
         """Jump to Settings scrolled to the usage card (from the chat menu)."""
@@ -3114,6 +4503,9 @@ class TakApp:
         if self.view == "settings":
             self.view = "chats" if self.current_chat_id is None else "chat"
             self._render()
+        elif self.view == "search":
+            self.view = "chats"
+            self._render()
         elif self.view == "chat":
             self.view = "chats"
             self._render()
@@ -3128,7 +4520,14 @@ class TakApp:
     async def open_chat(self, chat: Chat) -> None:
         self.current_chat_id = chat.id
         self.view = "chat"
+        # v1.3: every chat remembers the model you last used in it —
+        # switching back restores it (if that model still exists)
+        if chat.model and chat.model in [m for m, _ in self.models_cache]:
+            if chat.model != self.prefs.model:
+                self.prefs.model = chat.model
+                self.store.save_prefs()
         self.chat_screen = ChatScreen(self, chat)
+        self.chat_screen._load_draft()      # v1.3: restore unsent text
         self._render()
         # persisted queue: if this chat has queued messages from a previous
         # session (app closed while messages were waiting), resume now
@@ -3169,6 +4568,88 @@ class TakApp:
         except GroqError as ex:
             if not silent:
                 toast(self.page, ex.message, error=True)
+
+    # ------------------------------------------------------------ backup UI
+    async def backup_export_ui(self) -> None:
+        """Export everything (never the API key) to a JSON file via the
+        system save dialog; falls back to the clipboard if the picker
+        is unavailable (flet-web desktop-test builds)."""
+        page = self.page
+        try:
+            payload = self.store.export_backup().encode("utf-8")
+        except Exception as ex:  # noqa: BLE001
+            toast(page, f"Export failed: {ex}", error=True)
+            return
+        fname = f"takgroq-backup-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        fp = getattr(page, "_tak_fp", None)
+        if fp is None:
+            fp = ft.FilePicker()
+            try:
+                page.services.append(fp)
+                page.update()
+            except Exception:  # noqa: BLE001
+                pass
+            page._tak_fp = fp
+        try:
+            saved = await fp.save_file(dialog_title="Save TakGroq backup",
+                                       file_name=fname,
+                                       file_type=ft.FilePickerFileType.CUSTOM
+                                       if hasattr(ft.FilePickerFileType, "CUSTOM")
+                                       else ft.FilePickerFileType.ANY,
+                                       allowed_extensions=["json"],
+                                       src_bytes=payload)
+            if saved:
+                toast(page, f"Backup saved: {saved}")
+            else:
+                # user cancelled OR platform refused the bytes API — offer
+                # the clipboard so the data is never lost
+                await copy_text(page, self.store.export_backup())
+                toast(page, "Backup copied to clipboard (picker unavailable)")
+        except Exception as ex:  # noqa: BLE001
+            await copy_text(page, self.store.export_backup())
+            toast(page, "Backup copied to clipboard (picker unavailable)")
+
+    async def backup_import_ui(self, *, merge: bool = True) -> None:
+        """Pick a takgroq-backup-*.json and restore it (merge or wipe)."""
+        page = self.page
+        fp = getattr(page, "_tak_fp", None)
+        if fp is None:
+            fp = ft.FilePicker()
+            try:
+                page.services.append(fp)
+                page.update()
+            except Exception:  # noqa: BLE001
+                pass
+            page._tak_fp = fp
+        try:
+            files = await fp.pick_files(dialog_title="Choose a TakGroq backup",
+                                        file_type=ft.FilePickerFileType.CUSTOM
+                                        if hasattr(ft.FilePickerFileType, "CUSTOM")
+                                        else ft.FilePickerFileType.ANY,
+                                        allowed_extensions=["json", "txt"],
+                                        with_data=True)
+            if not files:
+                return
+            data = files[0].bytes
+            if data is None and files[0].path:
+                data = Path(files[0].path).read_bytes()
+            doc = json.loads((data or b"{}").decode("utf-8", "replace"))
+        except Exception as ex:  # noqa: BLE001
+            toast(page, f"Could not read the backup file: {ex}", error=True)
+            return
+        try:
+            counts = self.store.import_backup(doc, mode="merge" if merge else "overwrite")
+        except ValueError as ex:
+            toast(page, str(ex), error=True)
+            return
+        except Exception as ex:  # noqa: BLE001
+            toast(page, f"Import failed: {ex}", error=True)
+            return
+        self.store.prefs = self.store.load_prefs()
+        self.prefs = self.store.prefs
+        toast(page, f"Imported ✓ {counts['chats']} chats ({counts['messages']} messages), "
+                    f"{counts['folders']} folders, {counts['schedules']} schedules")
+        self.rebuild_current_view()
 
     # ------------------------------------------------------------ dialogs
     async def show_key_dialog(self) -> None:
@@ -3228,6 +4709,8 @@ class TakApp:
             self.page.add(build_settings_page(self))
         elif self.view == "schedules":
             self.page.add(build_schedules_page(self))
+        elif self.view == "search":
+            self.page.add(build_search_page(self))
         elif self.view == "chat" and self.chat_screen is not None:
             cs = self.chat_screen
             # queue banner: visible only when messages are waiting
@@ -3246,6 +4729,64 @@ class TakApp:
                                   on_click=lambda e: cs._clear_queue()),
                 ], spacing=6),
             )
+            # v1.3: schedules strip — active schedules targeting this chat
+            chat_schedules = [s for s in self.store.load_schedules()
+                              if s.chat_id == cs.chat.id and not s.done
+                              and not s.expired]
+            sched_strip = None
+            if chat_schedules:
+                def _sched_label(s) -> str:
+                    if s.kind == "once":
+                        return f"One time · {fmt_next_run(s.next_run())}"
+                    return f"{fmt_when_label(s)} · {fmt_next_run(s.next_run())}"
+                chips = []
+                for s in chat_schedules[:3]:
+                    chips.append(ft.Container(
+                        content=ft.Text(_sched_label(s), size=10,
+                                        color=CYAN if self.dark else CYAN_DARK,
+                                        max_lines=1),
+                        padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+                        bgcolor=ft.Colors.with_opacity(0.10, CYAN if self.dark else CYAN_DARK),
+                        border_radius=10,
+                    ))
+                if len(chat_schedules) > 3:
+                    chips.append(ft.Text(f"+{len(chat_schedules) - 3} more",
+                                         size=10, color=ft.Colors.ON_SURFACE_VARIANT))
+                sched_strip = ft.Container(
+                    padding=ft.Padding.symmetric(vertical=4, horizontal=12),
+                    bgcolor=ft.Colors.with_opacity(0.06, ft.Colors.OUTLINE),
+                    content=ft.Row(
+                        [ft.Icon(ft.Icons.SCHEDULE_SEND, size=14,
+                                 color=CYAN if self.dark else CYAN_DARK)] + chips,
+                        spacing=6, scroll=ft.ScrollMode.AUTO),
+                )
+            # v1.3: find-in-chat bar (visible while a find query is active)
+            find_bar = None
+            if cs.find_query:
+                matches = cs.find_matches()
+                pos_txt = (f"{min(cs.find_pos + 1, len(matches)) if matches else 0}"
+                           f"/{len(matches)}")
+                find_bar = ft.Container(
+                    padding=ft.Padding.symmetric(vertical=4, horizontal=8),
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+                    content=ft.Row([
+                        ft.Icon(ft.Icons.SEARCH, size=16,
+                                color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text(f"\"{cs.find_query[:24]}\" · {pos_txt}",
+                                size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                                expand=True, max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.IconButton(icon=ft.Icons.KEYBOARD_ARROW_UP, icon_size=16,
+                                      tooltip="Previous",
+                                      on_click=lambda e: cs.find_next(-1)),
+                        ft.IconButton(icon=ft.Icons.KEYBOARD_ARROW_DOWN, icon_size=16,
+                                      tooltip="Next",
+                                      on_click=lambda e: cs.find_next(1)),
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=16,
+                                      tooltip="Close find",
+                                      on_click=lambda e: cs.close_find()),
+                    ], spacing=2),
+                )
             self.page.add(ft.SafeArea(
                 expand=True,
                 # NO Stack: flet-web's raster skipped the whole Stack content
@@ -3254,6 +4795,8 @@ class TakApp:
                 # reliably; the jump button sits inside the composer row.
                 content=ft.Column([
                     self._chat_appbar(),
+                    *([find_bar] if find_bar is not None else []),
+                    *([sched_strip] if sched_strip is not None else []),
                     queue_banner,
                     cs.msgs_view,
                     ft.Container(
@@ -3292,6 +4835,42 @@ class TakApp:
             async def _export():
                 await copy_text(self.page, self.store.export_markdown(chat))
 
+            async def _share():
+                md = self.store.export_markdown(chat)
+                sh = getattr(self.page, "_tak_share", None)
+                if sh is None:
+                    sh = ft.Share()
+                    try:
+                        self.page.services.append(sh)
+                        self.page.update()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.page._tak_share = sh
+                try:
+                    await sh.share_text(md[:8000], title="Share chat")
+                except Exception:  # noqa: BLE001
+                    await copy_text(self.page, md)
+
+            def _find():
+                self.chat_screen.open_find()
+                # put the query prompt up: small inline dialog
+                prompt_dialog(
+                    self.page, "Find in chat",
+                    label="Search this chat",
+                    ok_text="Find",
+                    on_ok=lambda q: self._apply_find(q))
+
+            def _apply_find(q: str):
+                if self.chat_screen is None:
+                    return
+                self.chat_screen.find_query = (q or "").strip()
+                self.chat_screen.find_pos = 0
+                self._render()
+
+            def _templates():
+                if self.chat_screen is not None:
+                    self.chat_screen.open_templates()
+
             def _clear():
                 confirm_dialog(self.page, "Clear messages?",
                                "All messages in this chat are removed (the chat itself stays).",
@@ -3309,8 +4888,14 @@ class TakApp:
                 items=[
                     ft.PopupMenuItem(icon=ft.Icons.TUNE, content=ft.Text("Chat system prompt"),
                                      on_click=lambda e: asyncio.ensure_future(_sys_prompt())),
-                    ft.PopupMenuItem(icon=ft.Icons.CONTENT_COPY, content=ft.Text("Export chat (Markdown)"),
+                    ft.PopupMenuItem(icon=ft.Icons.SEARCH, content=ft.Text("Find in chat"),
+                                     on_click=lambda e: _find()),
+                    ft.PopupMenuItem(icon=ft.Icons.TEXT_SNIPPET, content=ft.Text("Templates"),
+                                     on_click=lambda e: _templates()),
+                    ft.PopupMenuItem(icon=ft.Icons.CONTENT_COPY, content=ft.Text("Copy chat (Markdown)"),
                                      on_click=lambda e: asyncio.ensure_future(_export())),
+                    ft.PopupMenuItem(icon=ft.Icons.SHARE, content=ft.Text("Share chat"),
+                                     on_click=lambda e: asyncio.ensure_future(_share())),
                     ft.PopupMenuItem(icon=ft.Icons.HOURGLASS_TOP,
                                      content=ft.Text("Clear queued messages"),
                                      on_click=lambda e: (cs._clear_queue()
@@ -3342,7 +4927,7 @@ class TakApp:
             title=ft.Column([
                 ft.Text(chat.title or "New chat", size=17, weight=ft.FontWeight.W_600,
                         max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                ft.Text(cs.prefs.model, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Text(cs.chat.model or cs.prefs.model, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
             ], spacing=0, tight=True),
             center_title=False,
             bgcolor=ft.Colors.SURFACE,

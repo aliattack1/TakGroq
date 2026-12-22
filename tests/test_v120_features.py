@@ -137,9 +137,9 @@ def test_catchup_fires_overdue():
             pass
 
     fake = FakeScheduler(FakeApp())
-    n = asyncio.get_event_loop().run_until_complete(fake.check()) \
-        if False else asyncio.run(fake.check())
-    assert n == 1
+    # v1.3: check() returns (sent, failed) — the injectable-clock refactor
+    sent, failed = asyncio.run(fake.check())
+    assert (sent, failed) == (1, 0)
     assert fired_ids == ["o1"]
     # overdue is now done; future is untouched
     by_id = {x.id: x for x in s.load_schedules()}

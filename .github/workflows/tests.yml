@@ -22,6 +22,17 @@ jobs:
       - name: Install flet
         run: |
           python -m pip install --upgrade pip
-          pip install flet==1.1.4 pytest
-      - name: Run smoke tests
-        run: pytest tests/ -v
+          pip install flet==1.1.4 flet-audio==1.1.4 pytest
+      - name: Run tests
+        run: pytest tests/ -v | tee pytest-log.txt
+      - name: Serialization check (msgpack safety of every screen)
+        run: |
+          pip install msgpack
+          python tests/serialization_check.py
+      - name: Upload pytest log (failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-log-${{ github.sha }}
+          path: pytest-log.txt
+          retention-days: 14

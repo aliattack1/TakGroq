@@ -131,6 +131,48 @@ async def main() -> int:
 
     screens["settings"] = m.build_settings_page(app)
 
+    # v1.3.0 surfaces
+    # bubble with ALL new params (speaker button, code prefs, font size)
+    for dark in (True, False):
+        screens[f"bubble_v13_dark={dark}"] = m.message_bubble(
+            chat.messages[1], dark, show_speak=True, on_speak=lambda msg: None,
+            on_template=lambda msg: None, on_retry_edit=lambda msg: None,
+            line_numbers=True, wrap_code=False, font_px=17)
+    # code card in both modes
+    screens["code_card_ln"] = m._code_card("py", "a\nb\nc", True,
+                                           line_numbers=True, wrap=True)
+    screens["code_card_scroll"] = m._code_card("py", "a\nb\nc", True,
+                                               line_numbers=False, wrap=False)
+    # search results page (with a hit and without)
+    app.search_query = "long"
+    screens["search_page_hit"] = m.build_search_page(app)
+    app.search_query = "zzznothing"
+    screens["search_page_empty"] = m.build_search_page(app)
+    app.search_query = ""
+    # chats page with an active multi-selection (bulk bar + starred tiles)
+    app.chat_selection.add(chat.id)
+    screens["chats_page_selection"] = m.build_chats_page(app)
+    app.chat_selection.clear()
+    # schedules page with an expired one + weekly weekday label
+    exp = m.Schedule(id="ser-exp", chat_id=chat.id, message="too late",
+                     kind="once", at=1, expired=True)
+    app.store.upsert_schedule(exp)
+    wk = m.Schedule(id="ser-wk", chat_id=chat.id, message="weekly",
+                    kind="weekly", at=m.time.time() + 700000, weekday=3)
+    app.store.upsert_schedule(wk)
+    screens["schedules_page_v13"] = m.build_schedules_page(app)
+    # chat view with find bar + schedule strip via _render
+    app.view = "chat"
+    app.chat_screen.find_query = "wrap"
+    app.chat_screen.find_pos = 0
+    app.page.controls = []
+    try:
+        app._render()
+        screens["chat_view_find_strip"] = app.page.controls[0] if app.page.controls else None
+    finally:
+        app.chat_screen.find_query = ""
+        app.view = "chats"
+
     failures = []
     for name, ctrl in screens.items():
         if ctrl is None:
@@ -145,7 +187,7 @@ async def main() -> int:
     if failures:
         print(f"\n{len(failures)} screens CRASH the msgpack packer")
         return 1
-    print("\nALL v1.2.0 SCREENS MSGPACK-SAFE")
+    print("\nALL SCREENS MSGPACK-SAFE (v1.0–v1.3)")
     return 0
 
 
