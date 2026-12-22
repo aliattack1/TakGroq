@@ -160,3 +160,33 @@ container for failures), floating behavior, 3s duration, 12dp margin,
 title, hint, optional CTA. Chats ("New chat" CTA), search, schedules
 ("New schedule" CTA), templates, and the chat screen all use it.
 **Check:** tests+smoke green; chats snapshot shows "38m" meta + badge row.
+
+### C16 — Theme tones: single code palette (done)
+**Applied:** `CODE_TONES` — one (bg, fg, border, header, dim) definition per
+theme shared by the Markdown style sheet and block code cards; inline `code`
+and fenced blocks can no longer drift. (Avatar tones were already paired.)
+**Check:** tests+smoke green.
+
+### C17 — Loading states (done)
+**Applied:** `_models_loading` flag on TakApp; the model sheet shows a thin
+progress bar while the list syncs; the Settings model row says
+"Syncing model list…" during fetch.
+**Check:** tests+smoke green.
+
+### C18 — Find-in-chat highlight (done)
+**Applied:** `find_query` (previously a dead param) now tints matching
+bubbles' border (35% secondary); the CURRENT match gets a 1.5dp accent ring;
+`_current_find_msg()` drives it; find_next no longer jumps to bottom.
+**Check:** tests+smoke green (smoke builds the find bar + matching bubble).
+
+### C19 — Motion: animated state changes (done)
+**Applied:** 150ms ease-out `animate` on chat tiles (selection recolor),
+schedule cards, search rows; queue banner animates in/out (200ms).
+**Check:** tests+smoke green.
+
+### C20 — Ink & pointer affordances (done)
+**Research:** every tappable surface needs ripple feedback (MD3 states).
+**Applied:** audited all custom tap targets — tiles, chips, suggestion chips,
+sheet rows, search rows all have ink=True (flet 1.1.4 Container has no
+mouse_cursor, so ink is the only available feedback).
+**Check:** tests+smoke green.

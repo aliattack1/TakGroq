@@ -168,6 +168,16 @@ R_XS = 8               # inline chips/badges — M3 "small"
 R_FULL = 999            # pills (chips, badges, composer) — M3 "full"
 R_GROUP = 6            # tight corner where grouped bubbles connect
 
+# Code-surface tones (bg, fg, border, header_bg, dim-label) per theme — one
+# definition shared by the Markdown style sheet and the block code cards so
+# inline `code` and ``` fences can never drift apart.
+CODE_TONES = {
+    True:  dict(bg="#0A1017", fg="#D8E2EC", border="#1E2833",
+                header="#131C27", dim="#8FA3B8"),
+    False: dict(bg="#F0F2F5", fg="#1A2330", border="#D5DAE1",
+                header="#E6EAF0", dim="#5A6675"),
+}
+
 # Avatar tone pairs (fg, bg-tint) per theme — deterministic pick from the
 # chat id/title hash, Contacts-style circles. All fg/bg pairs clear WCAG AA
 # for their 16px/600 label (checked with scripts/ui_contrast_audit.py).
@@ -1614,12 +1624,8 @@ def _code_style_sheet(dark: bool):
     Dark theme: deep navy surface + light text (no more white blocks).
     Light theme: neutral grey surface + dark text."""
     from flet.controls.core.markdown import MarkdownStyleSheet
-    if dark:
-        bg, fg = "#0A1017", "#D8E2EC"
-        border = "#1E2833"
-    else:
-        bg, fg = "#F0F2F5", "#1A2330"
-        border = "#D5DAE1"
+    t = CODE_TONES[dark]
+    bg, fg, border = t["bg"], t["fg"], t["border"]
     return MarkdownStyleSheet(
         code_text_style=ft.TextStyle(font_family="monospace", size=TS_BODY_MD, color=fg),
         codeblock_decoration=ft.BoxDecoration(
@@ -1889,12 +1895,9 @@ def _code_card(lang: str, code: str, dark: bool, *,
     blocks in the app behave consistently."""
     code = code.rstrip("\n")
     lang = (lang or "").strip().lower() or "code"
-    if dark:
-        bg, header_bg, border = "#0A1017", "#131C27", "#1E2833"
-        fg, dim = "#D8E2EC", "#8FA3B8"
-    else:
-        bg, header_bg, border = "#F0F2F5", "#E6EAF0", "#D5DAE1"
-        fg, dim = "#1A2330", "#5A6675"
+    t = CODE_TONES[dark]
+    bg, header_bg, border = t["bg"], t["header"], t["border"]
+    fg, dim = t["fg"], t["dim"]
 
     async def _do_copy():
         await copy_text(_current_page(), code)
@@ -2008,7 +2011,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
                    show_speak: bool = False, on_speak=None,
                    line_numbers: bool = False, wrap_code: bool = True,
                    on_template=None, on_retry_edit=None,
-                   find_query: str = "") -> ft.Control:
+                   find_query: str = "", find_current: bool = False) -> ft.Control:
     """One chat bubble. User = right-aligned orange tint; AI = left card with
     model chip. The trailing ⋮ menu gives Edit / Copy / Retry / Delete.
     editing=True swaps the bubble body for an in-place editor.
@@ -2167,9 +2170,14 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
                                else ft.Colors.SURFACE_CONTAINER if dark
                                else ft.Colors.SURFACE_CONTAINER_LOW)),
         border_radius=ft.BorderRadius(tl, tr, br, bl),
-        # failed sends get a visible error outline, normal bubbles a hairline
+        # failed sends get a visible error outline; find matches get a
+        # highlight ring (current match in accent), normal bubbles a hairline
         border=(ft.Border.all(1, ft.Colors.ERROR) if msg.error
-                else ft.Border.all(1, ft.Colors.with_opacity(0.07, ft.Colors.OUTLINE))),
+                else (ft.Border.all(1.5, ACCENT if dark else ACCENT_DARK)
+                      if find_current
+                      else (ft.Border.all(1, ft.Colors.with_opacity(0.35, ft.Colors.SECONDARY))
+                            if find_query and find_query.lower() in (msg.content or "").lower()
+                            else ft.Border.all(1, ft.Colors.with_opacity(0.07, ft.Colors.OUTLINE))))),
         animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
     )
 
@@ -2405,10 +2413,21 @@ class ChatScreen:
             wrap_code=getattr(prefs, "code_wrap", True),
             on_template=self.save_template,
             on_retry_edit=self.retry_with_edit,
+            find_query=self.find_query,
+            find_current=(self._current_find_msg() is m),
         )
 
     def _set_draft(self, v: str) -> None:
         self.edit_draft = v
+
+    def _current_find_msg(self) -> Optional[Msg]:
+        """The message the find bar currently points at (None if no match)."""
+        if not self.find_query:
+            return None
+        matches = self.find_matches()
+        if not matches:
+            return None
+        return matches[self.find_pos % len(matches)][1]
 
     def _empty_state(self) -> ft.Control:
         pers = personalization_summary(self.prefs)
@@ -2595,7 +2614,6 @@ class ChatScreen:
             toast(self.page, "No matches" if self.find_query else "Type to search")
             return
         self.find_pos = (self.find_pos + delta) % len(matches)
-        self._scroll_bottom()          # cheap approximation: ensure visible
         self.app.rebuild_current_view()
 
     # ------------------------------------------------------------ retry-with-edit
@@ -3030,6 +3048,7 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
             bgcolor=(ft.Colors.SURFACE_CONTAINER if dark
                      else ft.Colors.SURFACE_CONTAINER_LOW),
             border_radius=R_CARD,
+            animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
             content=ft.Column([
                 ft.Row([
                     ft.Icon(ft.Icons.SCHEDULE_SEND if not sch.done
@@ -3493,6 +3512,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                      (ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW)),
             border=ft.Border.all(1.5, ft.Colors.SECONDARY) if selected else None,
             border_radius=R_CARD, ink=True,
+            animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
             on_click=(lambda e, cc=c: _toggle_select(cc.id)) if selection
             else (lambda e, cc=c: asyncio.ensure_future(app.open_chat_by_id(cc.id))),
             on_long_press=lambda e, cc=c: _toggle_select(cc.id),
@@ -3675,6 +3695,7 @@ def build_search_page(app: "TakApp") -> ft.Control:
             bgcolor=(ft.Colors.SURFACE_CONTAINER if dark
                      else ft.Colors.SURFACE_CONTAINER_LOW),
             border_radius=R_CARD, ink=True,
+            animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
             on_click=lambda e, cid=c.id: asyncio.ensure_future(app.open_chat_by_id(cid)),
         )
 
@@ -3831,6 +3852,8 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 
     # ---- model (v1.4: tap row opens the searchable picker sheet)
     def _cur_desc() -> str:
+        if getattr(app, "_models_loading", False):
+            return "Syncing model list…"
         return dict(app.models_cache).get(prefs.model, "")
 
     model_row = ft.Container(
@@ -3853,7 +3876,8 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             ft.Icon(ft.Icons.CHEVRON_RIGHT, size=20,
                     color=ft.Colors.ON_SURFACE_VARIANT),
         ], spacing=8),
-        ink=True, border_radius=R_SM, on_click=lambda e: app.show_model_sheet(),
+        ink=True, border_radius=R_SM,
+        on_click=lambda e: app.show_model_sheet(),
         padding=ft.Padding.symmetric(horizontal=4, vertical=4),
     )
 
@@ -4312,6 +4336,7 @@ class TakApp:
         self.scheduler = Scheduler(self)
         self.search_query: str = ""        # v1.3: chats-page search
         self.chat_selection: set = set()  # v1.3: multi-select chat ids
+        self._models_loading: bool = False  # v1.4: model list fetch in flight
 
         page.title = f"{APP_NAME} {APP_VERSION}"
         self.apply_theme()
@@ -4698,8 +4723,13 @@ class TakApp:
             self.store.save_prefs()
 
     async def refresh_models(self, silent: bool = False) -> None:
-        if not self.prefs.api_key:
+        if not self.prefs.api_key or self._models_loading:
             return
+        self._models_loading = True
+        try:
+            self.refresh_chat_list()   # repaint the Settings row hint
+        except Exception:  # noqa: BLE001
+            pass
         try:
             models = await groq_list_models(self.prefs.api_key, self.prefs.base_url)
             self.set_models(models)
@@ -4708,6 +4738,12 @@ class TakApp:
         except GroqError as ex:
             if not silent:
                 toast(self.page, ex.message, error=True)
+        finally:
+            self._models_loading = False
+            try:
+                self.refresh_chat_list()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------ backup UI
     async def backup_export_ui(self) -> None:
@@ -4864,8 +4900,14 @@ class TakApp:
                 ], spacing=12),
                 padding=ft.Padding.symmetric(horizontal=12, vertical=4),
                 bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY) if cur else None,
-                border_radius=R_SM, ink=True, on_click=lambda e: _pick(),
+                border_radius=R_SM, ink=True,
+                on_click=lambda e: _pick(),
             )
+
+        loading_bar = ft.ProgressBar(
+            height=2, color=accent,
+            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.OUTLINE),
+            visible=self._models_loading)
 
         def _render_rows():
             q = (search.value or "").strip().lower()
@@ -4908,6 +4950,7 @@ class TakApp:
                     ft.Container(
                         padding=ft.Padding.symmetric(horizontal=4),
                         content=search),
+                    loading_bar,
                     rows_col,
                 ], spacing=8, tight=True, height=sheet_h),
             ),
@@ -4994,6 +5037,7 @@ class TakApp:
             nq = cs._queued_count()
             queue_banner = ft.Container(
                 visible=bool(nq),
+                animate=ft.Animation(200, ft.AnimationCurve.EASE_OUT),
                 padding=ft.Padding.symmetric(vertical=4, horizontal=12),
                 bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
                 content=ft.Row([
