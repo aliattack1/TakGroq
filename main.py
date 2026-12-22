@@ -369,6 +369,10 @@ class Prefs:
     tts_speed: float = 1.0
     favorite_models: list[str] = field(default_factory=list)
     auto_title: bool = True
+    # v1.6 plugins: enable flags + per-plugin credentials (device-local,
+    # same trust level as api_key — never synced anywhere)
+    plugins_enabled: dict = field(default_factory=dict)
+    plugin_secrets: dict = field(default_factory=dict)
     overdue_expire_hours: float = 24.0        # once-schedules older than this expire
     drafts: dict[str, str] = field(default_factory=dict)   # chat_id → unsent composer text
 
@@ -416,6 +420,15 @@ class Prefs:
         if isinstance(d.get("drafts"), dict):
             p.drafts = {str(k): str(v)[:MAX_INPUT_CHARS]
                         for k, v in d["drafts"].items()}
+        if isinstance(d.get("plugins_enabled"), dict):
+            p.plugins_enabled = {str(k): bool(v)
+                                  for k, v in d["plugins_enabled"].items()}
+        if isinstance(d.get("plugin_secrets"), dict):
+            p.plugin_secrets = {
+                str(pid): {str(k): str(v) for k, v in (sec or {}).items()
+                           if str(v).strip()}
+                for pid, sec in d["plugin_secrets"].items()
+                if isinstance(sec, dict)}
         return p
 
 
@@ -949,6 +962,8 @@ class Store:
         self.folders_path = self.dir / "folders.json"
         self.schedules_path = self.dir / "schedules.json"
         self.templates_path = self.dir / "templates.json"
+        self.workspaces_dir = self.dir / "workspaces"    # v1.6 plugin files
+        self.workspaces_dir.mkdir(parents=True, exist_ok=True)
         self._cache: dict[str, Chat] = {}
         self.usage = UsageTracker(self)
 
@@ -1221,6 +1236,12 @@ class Store:
 
     def _chat_path(self, cid: str) -> Path:
         return self.chats_dir / (safe_id(cid) + ".json")
+
+    def workspace_for(self, chat_id: str) -> Path:
+        """Per-chat sandboxed dir for plugin file tools."""
+        ws = self.workspaces_dir / safe_id(chat_id)
+        ws.mkdir(parents=True, exist_ok=True)
+        return ws
 
     def load_chat(self, cid: str) -> Optional[Chat]:
         if cid in self._cache:
@@ -1803,6 +1824,862 @@ async def run_completion(*, api_key: str, model: str, messages: list[dict],
     finally:
         if on_status is not None:
             on_status("")
+
+
+# ================================================================== PLUGINS
+# A plugin = a bundle of named tools the model can call (Groq function
+# calling). The framework is deliberately small and strict:
+#
+#   ToolParam / ToolResult  — the wire contract
+#   Tool                    — one action: name, params, danger, run()
+#   Plugin                  — metadata + secrets schema + its tools
+#   PluginManager           — registry, enable/secrets, OpenAI manifest,
+#                              safe execution (executor + arg validation)
+#
+# Tools are SYNCHRONOUS (blocking IO is fine — they run in a worker thread)
+# unless Tool.ui=True, which runs on the UI loop (device actions).
+# Dangerous tools (external effects) require a per-call confirmation from
+# the user before the manager is even asked to run them.
+
+WS_FILE_CAP = 1_000_000        # 1 MB max per workspace file
+WS_READ_CAP = 32_000           # 32 KB returned to the model per read
+WEB_TEXT_CAP = 4_000           # chars of a fetched page given to the model
+MAX_TOOL_HOPS = 6              # tool-calling rounds per reply
+
+
+@dataclass(frozen=True)
+class SecretSpec:
+    """One credential a plugin needs (stored device-local in prefs)."""
+    key: str
+    label: str
+    help: str = ""
+    password: bool = True       # masked in the UI
+
+
+@dataclass(frozen=True)
+class ToolParam:
+    name: str
+    type: str = "string"        # string | number | boolean
+    description: str = ""
+    required: bool = True
+
+
+@dataclass
+class ToolResult:
+    ok: bool
+    output: str = ""
+    data: dict = field(default_factory=dict)
+
+    @classmethod
+    def text(cls, output: str, **data) -> "ToolResult":
+        return cls(ok=True, output=str(output), data=dict(data))
+
+    @classmethod
+    def error(cls, output: str) -> "ToolResult":
+        return cls(ok=False, output=str(output))
+
+    def short(self) -> str:
+        """One compact line for tool cards."""
+        line = " ".join(self.output.split())
+        return line[:96] + ("…" if len(line) > 96 else "")
+
+
+class ToolContext:
+    """Everything a tool may touch: the app, page, current chat, the chat's
+    sandboxed workspace root, and this plugin's secrets. No store access —
+    persistence flows through ChatScreen only."""
+    __slots__ = ("app", "page", "chat", "ws_root", "secrets")
+
+    def __init__(self, app=None, page=None, chat=None, ws_root=None,
+                 secrets: Optional[dict] = None):
+        self.app = app
+        self.page = page
+        self.chat = chat
+        self.ws_root = ws_root
+        self.secrets = dict(secrets or {})
+
+
+class Tool:
+    """One callable action. `run` must be pure Python: no UI, no flet calls
+    (unless ui=True), raise nothing — return ToolResult.error instead."""
+    name: str = ""
+    description: str = ""
+    params: tuple = ()
+    danger: bool = False        # requires explicit user confirmation
+    ui: bool = False            # runs on the UI loop, not a worker thread
+
+    def run(self, ctx: ToolContext, **kwargs) -> ToolResult:  # pragma: no cover
+        return ToolResult.error("Tool not implemented")
+
+    def schema(self) -> dict:
+        props = {p.name: ({"type": p.type} if p.type != "string"
+                          else {"type": "string", "description": p.description})
+                 for p in self.params}
+        if props and all(p.type == "string" for p in self.params):
+            props = {p.name: {"type": p.type, "description": p.description}
+                     for p in self.params}
+        return {"type": "object", "properties": props,
+                "required": [p.name for p in self.params if p.required]}
+
+
+class Plugin:
+    """A bundle of tools + metadata + the credentials it needs."""
+    id: str = ""
+    name: str = ""
+    icon: str = ft.Icons.EXTENSION
+    description: str = ""
+    version: str = "1.0.0"
+    author: str = "TakGroq"
+    default_on: bool = True
+    secrets_schema: tuple = ()   # tuple[SecretSpec, ...]
+
+    def tools(self) -> list[Tool]:  # pragma: no cover
+        return []
+
+    def missing_secrets(self, secrets: dict) -> list[str]:
+        have = {k: str(v).strip() for k, v in (secrets or {}).items()}
+        return [spec.key for spec in self.secrets_schema
+                if not have.get(spec.key)]
+
+    def test_connection(self, secrets: dict) -> tuple:  # pragma: no cover
+        """(ok, message) — optional check shown in Settings."""
+        return True, "No test needed"
+
+
+def _ws_safe_path(root: Path, name: str) -> Optional[Path]:
+    """Resolve `name` inside `root`, rejecting anything that escapes it
+    (absolute paths, .., backslashes, NUL, symlinks pointing outside)."""
+    if not name or not root:
+        return None
+    n = str(name).strip().replace("\\", "/")
+    if not n or n.startswith(("/", "~")) or "\x00" in n:
+        return None
+    parts = [p for p in n.split("/") if p not in ("", ".")]
+    if ".." in parts or any(len(p) > 128 for p in parts):
+        return None
+    try:
+        target = (root.joinpath(*parts)).resolve()
+        root_res = root.resolve()
+        if target != root_res and root_res not in target.parents:
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return target
+
+
+# ------------------------------------------------------------ workspace plugin
+class _WsList(Tool):
+    name = "list_files"
+    description = ("List every file in this chat's private workspace, with "
+                   "sizes. Use this before read_file to see what exists.")
+
+    def run(self, ctx, **kw):
+        root = ctx.ws_root
+        try:
+            files = sorted((p for p in root.iterdir() if p.is_file()),
+                           key=lambda p: p.name.lower())
+        except OSError as ex:
+            return ToolResult.error(f"Workspace unavailable: {ex}")
+        if not files:
+            return ToolResult.text("The workspace is empty — nothing saved "
+                                   "in this chat yet.")
+        lines = [f"{p.name} ({p.stat().st_size:,} B)" for p in files]
+        return ToolResult.text("\n".join(lines),
+                               files=[p.name for p in files])
+
+
+class _WsRead(Tool):
+    name = "read_file"
+    description = ("Read a text file from this chat's workspace. Returns "
+                   "its full content (up to 32 KB).")
+    params = (ToolParam("name", "string", "File name, e.g. notes.txt"),)
+
+    def run(self, ctx, name="", **kw):
+        target = _ws_safe_path(ctx.ws_root, str(name or ""))
+        if target is None or not target.exists():
+            return ToolResult.error(f"No file named \"{name}\" in this "
+                                   f"workspace. Call list_files first.")
+        try:
+            text = target.read_text("utf-8", errors="replace")[:WS_READ_CAP]
+        except OSError as ex:
+            return ToolResult.error(f"Could not read the file: {ex}")
+        return ToolResult.text(text or "(empty file)")
+
+
+class _WsWrite(Tool):
+    name = "write_file"
+    description = ("Create or overwrite a text file in this chat's private "
+                   "workspace (set append=true to add to an existing file). "
+                   "Files stay on this device.")
+    params = (ToolParam("name", "string", "File name, e.g. poem.txt"),
+              ToolParam("content", "string", "Full file content"),
+              ToolParam("append", "boolean", "Add to the end instead of "
+                        "overwriting", required=False))
+
+    def run(self, ctx, name="", content="", append=False, **kw):
+        target = _ws_safe_path(ctx.ws_root, str(name or ""))
+        if target is None:
+            return ToolResult.error("That name is not allowed. Use a simple "
+                                   "file name like \"notes.txt\".")
+        data = str(content or "")
+        if len(data.encode('utf-8', 'ignore')) > WS_FILE_CAP:
+            return ToolResult.error(f"File too large — the cap is "
+                                    f"{WS_FILE_CAP:,} bytes.")
+        try:
+            mode = "a" if append and target.exists() else "w"
+            with target.open(mode, encoding="utf-8") as f:
+                f.write(data)
+            total = target.stat().st_size
+        except OSError as ex:
+            return ToolResult.error(f"Could not write the file: {ex}")
+        verb = "appended to" if mode == "a" else "wrote"
+        return ToolResult.text(f"Successfully {verb} \"{target.name}\" "
+                               f"({total:,} bytes total).")
+
+
+class _WsDelete(Tool):
+    name = "delete_file"
+    description = "Delete a file from this chat's workspace. Cannot be undone."
+    danger = True
+    params = (ToolParam("name", "string", "File to delete"),)
+
+    def run(self, ctx, name="", **kw):
+        target = _ws_safe_path(ctx.ws_root, str(name or ""))
+        if target is None or not target.exists():
+            return ToolResult.error(f"No file named \"{name}\".")
+        try:
+            target.unlink()
+        except OSError as ex:
+            return ToolResult.error(f"Could not delete: {ex}")
+        return ToolResult.text(f"Deleted \"{target.name}\".")
+
+
+class WorkspacePlugin(Plugin):
+    id = "workspace"
+    name = "Workspace files"
+    icon = ft.Icons.FOLDER_OPEN
+    description = ("Read, write, list and delete text files in each chat's "
+                   "private on-device workspace. /ls /read /write /rm also "
+                   "work without the model.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_WsList(), _WsRead(), _WsWrite(), _WsDelete()]
+
+
+# ------------------------------------------------------------------ web plugin
+class _WebFetch(Tool):
+    name = "fetch_url"
+    description = ("Fetch a public URL and return its text (HTML stripped to "
+                   "readable words, capped). Use for reading pages or APIs "
+                   "the user links.")
+    params = (ToolParam("url", "string", "Full http(s) URL"),)
+
+    def run(self, ctx, url="", **kw):
+        import html as _html
+        u = str(url or "").strip()
+        if not (u.startswith("http://") or u.startswith("https://")):
+            return ToolResult.error("Only http(s) URLs can be fetched.")
+        req = urllib.request.Request(u, headers={
+            "User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r:
+                ctype = (r.headers.get("content-type") or "").lower()
+                raw = r.read(200_000).decode("utf-8", "replace")
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Fetch failed: {ex}")
+        if "html" in ctype:
+            raw = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
+            raw = re.sub(r"(?s)<[^>]+>", " ", raw)
+            raw = _html.unescape(raw)
+        text = re.sub(r"[ \t\r\f\v]+", " ", raw)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return ToolResult.text(text[:WEB_TEXT_CAP] +
+                               ("\n…(truncated)" if len(text) > WEB_TEXT_CAP
+                                else ""))
+
+
+class WebPlugin(Plugin):
+    id = "web"
+    name = "Web fetch"
+    icon = ft.Icons.PUBLIC
+    description = ("Let the model read a public web page or API you link. "
+                   "Read-only — no cookies, no logins.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_WebFetch()]
+
+
+# --------------------------------------------------------------- github plugin
+GH_API = "https://api.github.com"
+
+
+def _gh_request(method: str, path: str, pat: str, body: Optional[dict] = None,
+                timeout: float = 20.0):
+    """One GitHub REST call. Returns (status:int, parsed_json_or_text)."""
+    url = path if path.startswith("http") else GH_API + path
+    req = urllib.request.Request(url, method=method, headers={
+        "Authorization": f"Bearer {pat}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    })
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, data=data, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            try:
+                return r.status, json.loads(raw) if raw else {}
+            except ValueError:
+                return r.status, raw
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, raw
+        except Exception:  # noqa: BLE001
+            return e.code, ""
+
+
+def _gh_short_iso(iso: str) -> str:
+    """2024-01-02T15:04:05Z → '2 Jan 15:04' (compact for lists)."""
+    try:
+        import datetime as _dt
+        d = _dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        return d.strftime("%d %b %H:%M") + " UTC"
+    except (ValueError, TypeError):
+        return str(iso or "")[:16]
+
+
+class _GhBase(Tool):
+    def _pat(self, ctx):
+        return (ctx.secrets.get("pat") or "").strip()
+
+
+class _GhWhoami(_GhBase):
+    name = "gh_whoami"
+    description = "Which GitHub account the PAT belongs to (login, name, plan)."
+
+    def run(self, ctx, **kw):
+        st, j = _gh_request("GET", "/user", self._pat(ctx))
+        if st != 200 or not isinstance(j, dict):
+            return ToolResult.error(f"GitHub said HTTP {st}: "
+                                    f"{j if isinstance(j, str) else 'auth failed'}")
+        return ToolResult.text(
+            f"Logged in as {j.get('login')} (name: {j.get('name') or '—'}, "
+            f"public repos: {j.get('public_repos')}, plan: {j.get('plan', {}).get('name', '—')})",
+            login=j.get("login"))
+
+
+class _GhListRepos(_GhBase):
+    name = "gh_list_repos"
+    description = "List the user's repositories, most recently pushed first."
+    params = (ToolParam("limit", "number", "How many (1-30, default 10)",
+                        required=False),)
+
+    def run(self, ctx, limit=10, **kw):
+        try:
+            limit = max(1, min(30, int(limit)))
+        except (TypeError, ValueError):
+            limit = 10
+        st, j = _gh_request("GET", f"/user/repos?sort=pushed&per_page={limit}",
+                            self._pat(ctx))
+        if st != 200 or not isinstance(j, list):
+            return ToolResult.error(f"GitHub said HTTP {st}.")
+        if not j:
+            return ToolResult.text("No repositories yet.")
+        lines = [f"{r.get('full_name')} [{'private' if r.get('private') else 'public'}]"
+                 f" — pushed {_gh_short_iso(r.get('pushed_at') or '')}"
+                 for r in j]
+        return ToolResult.text("\n".join(lines))
+
+
+def _gh_default_branch(ctx, repo: str) -> str:
+    st, j = _gh_request("GET", f"/repos/{repo}", (ctx.secrets.get("pat") or ""))
+    if st == 200 and isinstance(j, dict):
+        return str(j.get("default_branch") or "main")
+    return "main"
+
+
+class _GhReadFile(_GhBase):
+    name = "gh_read_file"
+    description = ("Read a file from a GitHub repo you can access (public or "
+                   "your own private repo via the PAT).")
+    params = (ToolParam("repo", "string", "owner/name, e.g. aliattack1/TakGroq"),
+              ToolParam("path", "string", "Path inside the repo"),
+              ToolParam("branch", "string", "Branch (default: main)", required=False))
+
+    def run(self, ctx, repo="", path="", branch="", **kw):
+        import base64
+        q = f"?ref={urllib.parse.quote(str(branch))}" if branch else ""
+        st, j = _gh_request("GET",
+                            f"/repos/{repo}/contents/{urllib.parse.quote(str(path))}{q}",
+                            self._pat(ctx))
+        if st != 200 or not isinstance(j, dict):
+            return ToolResult.error(f"HTTP {st}: "
+                                    f"{(j.get('message') if isinstance(j, dict) else j)}")
+        try:
+            text = base64.b64decode(j.get("content") or "").decode("utf-8",
+                                                                   "replace")
+        except Exception:  # noqa: BLE001
+            return ToolResult.error("Could not decode the file (binary?)")
+        return ToolResult.text(text[:WS_READ_CAP])
+
+
+class _GhWriteFile(_GhBase):
+    name = "gh_write_file"
+    description = ("Create or update a file in a GitHub repo — this COMMITS "
+                   "immediately with the given message. Use for pushing "
+                   "content the user asked you to publish.")
+    danger = True
+    params = (ToolParam("repo", "string", "owner/name"),
+              ToolParam("path", "string", "Path inside the repo"),
+              ToolParam("content", "string", "Full new file content"),
+              ToolParam("message", "string", "Commit message"),
+              ToolParam("branch", "string", "Branch (default: the repo's default)",
+                        required=False))
+
+    def run(self, ctx, repo="", path="", content="", message="", branch="", **kw):
+        pat = self._pat(ctx)
+        br = str(branch).strip() or _gh_default_branch(ctx, str(repo))
+        st, j = _gh_request(
+            "GET",
+            f"/repos/{repo}/contents/{urllib.parse.quote(str(path))}?ref={br}",
+            pat)
+        sha = j.get("sha") if (st == 200 and isinstance(j, dict)) else None
+        import base64
+        st, j = _gh_request("PUT", f"/repos/{repo}/contents/{urllib.parse.quote(str(path))}",
+                            pat, {
+                                "message": str(message or "Update from TakGroq"),
+                                "content": base64.b64encode(
+                                    str(content).encode("utf-8")).decode("ascii"),
+                                "branch": br,
+                                **({"sha": sha} if sha else {}),
+                            })
+        if st not in (200, 201) or not isinstance(j, dict):
+            return ToolResult.error(f"GitHub said HTTP {st}: "
+                                    f"{j.get('message') if isinstance(j, dict) else j}")
+        c = (j.get("commit") or {})
+        return ToolResult.text(
+            f"Committed to {repo} on branch {br} — {c.get('sha', '')[:8]}: "
+            f"\"{message or 'Update from TakGroq'}\".",
+            sha=c.get("sha"), url=(c.get("html_url") or ""))
+
+
+class _GhListIssues(_GhBase):
+    name = "gh_list_issues"
+    description = "List open issues of a repo (number, title, author)."
+    params = (ToolParam("repo", "string", "owner/name"),
+              ToolParam("limit", "number", "How many (1-30, default 10)",
+                        required=False))
+
+    def run(self, ctx, repo="", limit=10, **kw):
+        try:
+            limit = max(1, min(30, int(limit)))
+        except (TypeError, ValueError):
+            limit = 10
+        st, j = _gh_request("GET", f"/repos/{repo}/issues?state=open&per_page={limit}",
+                            self._pat(ctx))
+        if st != 200 or not isinstance(j, list):
+            return ToolResult.error(f"GitHub said HTTP {st}.")
+        issues = [i for i in j if "pull_request" not in i]
+        if not issues:
+            return ToolResult.text("No open issues.")
+        return ToolResult.text("\n".join(
+            f"#{i.get('number')} {i.get('title')} — by "
+            f"{(i.get('user') or {}).get('login', '?')}" for i in issues))
+
+
+class _GhCreateIssue(_GhBase):
+    name = "gh_create_issue"
+    description = "Open a new issue in a GitHub repo."
+    danger = True
+    params = (ToolParam("repo", "string", "owner/name"),
+              ToolParam("title", "string", "Issue title"),
+              ToolParam("body", "string", "Issue description", required=False))
+
+    def run(self, ctx, repo="", title="", body="", **kw):
+        st, j = _gh_request("POST", f"/repos/{repo}/issues", self._pat(ctx),
+                            {"title": str(title), "body": str(body or "")})
+        if st != 201 or not isinstance(j, dict):
+            return ToolResult.error(f"GitHub said HTTP {st}: "
+                                    f"{j.get('message') if isinstance(j, dict) else j}")
+        return ToolResult.text(f"Issue #{j.get('number')} created: {j.get('html_url')}",
+                               url=j.get("html_url"))
+
+
+class _GhCreateRepo(_GhBase):
+    name = "gh_create_repo"
+    description = "Create a new repository under the authenticated account."
+    danger = True
+    params = (ToolParam("name", "string", "New repo name"),
+              ToolParam("private", "boolean", "Private? (default true)",
+                        required=False),
+              ToolParam("description", "string", "Short description",
+                        required=False))
+
+    def run(self, ctx, name="", private=True, description="", **kw):
+        st, j = _gh_request("POST", "/user/repos", self._pat(ctx), {
+            "name": str(name),
+            "private": bool(private),
+            "description": str(description or ""),
+            "auto_init": True,
+        })
+        if st != 201 or not isinstance(j, dict):
+            return ToolResult.error(f"GitHub said HTTP {st}: "
+                                    f"{j.get('message') if isinstance(j, dict) else j}")
+        return ToolResult.text(f"Created {j.get('full_name')} — {j.get('html_url')}",
+                               url=j.get("html_url"))
+
+
+class GitHubPlugin(Plugin):
+    id = "github"
+    name = "GitHub"
+    icon = ft.Icons.CODE_ROUNDED
+    description = ("Push to GitHub: list/read/write files (commits), manage "
+                   "issues, create repos. Needs a personal access token with "
+                   "repo scope.")
+    default_on = False
+    secrets_schema = (SecretSpec("pat", "Personal access token",
+                                 "github.com → Settings → Developer settings → "
+                                 "Tokens (classic) — scope: repo. Stored only "
+                                 "on this device."),)
+
+    def tools(self):
+        return [_GhWhoami(), _GhListRepos(), _GhReadFile(), _GhWriteFile(),
+                _GhListIssues(), _GhCreateIssue(), _GhCreateRepo()]
+
+    def test_connection(self, secrets):
+        pat = (secrets or {}).get("pat", "")
+        st, j = _gh_request("GET", "/user", pat)
+        if st == 200 and isinstance(j, dict):
+            return True, f"Logged in as {j.get('login')}"
+        return False, f"GitHub said HTTP {st} — check the token."
+
+
+# ---------------------------------------------------------------- gmail plugin
+class _GmailSend(Tool):
+    name = "gmail_send"
+    description = ("Send an email through the configured Gmail account. "
+                   "Double-check the recipient and content before sending.")
+    danger = True
+    params = (ToolParam("to", "string", "Recipient email address"),
+              ToolParam("subject", "string", "Email subject"),
+              ToolParam("body", "string", "Email body (plain text)"))
+
+    def _send(self, ctx, to, subject, body):
+        import smtplib
+        from email.mime.text import MIMEText
+        email = ctx.secrets.get("email", "")
+        pwd = ctx.secrets.get("app_password", "")
+        msg = MIMEText(str(body or ""))
+        msg["Subject"] = str(subject or "")
+        msg["From"] = email
+        msg["To"] = str(to)
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as smtp:
+            smtp.starttls()
+            smtp.login(email, pwd)
+            smtp.send_message(msg)
+        return f"Email sent to {to}."
+
+    def run(self, ctx, to="", subject="", body="", **kw):
+        if "@" not in str(to or ""):
+            return ToolResult.error("That doesn't look like an email address.")
+        try:
+            return ToolResult.text(self._send(ctx, to, subject, body))
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Sending failed: {ex}. If Gmail rejects "
+                                   "the password, create an App Password "
+                                   "(Google Account → Security → 2FA → App "
+                                   "passwords) and use that here.")
+
+
+class _GmailSendMe(_GmailSend):
+    name = "gmail_send_to_me"
+    description = "Send an email to your own configured Gmail address."
+    params = (ToolParam("subject", "string", "Email subject"),
+              ToolParam("body", "string", "Email body"))
+
+    def run(self, ctx, subject="", body="", **kw):
+        me = (ctx.secrets.get("email") or "").strip()
+        if not me:
+            return ToolResult.error("No Gmail account configured in Settings → "
+                                   "Plugins → Gmail.")
+        return super().run(ctx, to=me, subject=subject, body=body)
+
+
+class GmailPlugin(Plugin):
+    id = "gmail"
+    name = "Gmail"
+    icon = ft.Icons.MAIL_ROUNDED
+    description = ("Send emails from your Gmail account. Needs your address "
+                   "plus an App Password (Google Account → Security → "
+                   "2-Step Verification → App passwords). Stored only on "
+                   "this device.")
+    default_on = False
+    secrets_schema = (SecretSpec("email", "Your Gmail address",
+                                 password=False),
+                      SecretSpec("app_password", "App password",
+                                 "16-character code from Google — NOT your "
+                                 "normal password."))
+
+    def tools(self):
+        return [_GmailSend(), _GmailSendMe()]
+
+    def test_connection(self, secrets):
+        import smtplib
+        try:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as smtp:
+                smtp.starttls()
+                smtp.login(secrets.get("email", ""),
+                           secrets.get("app_password", ""))
+            return True, "Gmail login works."
+        except Exception as ex:  # noqa: BLE001
+            return False, f"Login failed: {ex}"
+
+
+# --------------------------------------------------------------- device plugin
+class _DevOpenUrl(Tool):
+    name = "open_url"
+    description = "Open a URL in the phone/browser (maps, videos, docs…)."
+    danger = True
+    ui = True
+    params = (ToolParam("url", "string", "Full http(s) URL"),)
+
+    def run(self, ctx, url="", **kw):
+        u = str(url or "").strip()
+        if not (u.startswith("http://") or u.startswith("https://")):
+            return ToolResult.error("Only http(s) URLs can be opened.")
+        try:
+            ctx.page.launch_url(u)
+            return ToolResult.text(f"Opened {u}.")
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Could not open: {ex}")
+
+
+class _DevClipboard(Tool):
+    name = "copy_to_clipboard"
+    description = "Copy text to the device clipboard."
+    ui = True
+    params = (ToolParam("text", "string", "Text to copy"),)
+
+    def run(self, ctx, text="", **kw):
+        asyncio.ensure_future(copy_text(ctx.page, str(text or "")))
+        return ToolResult.text("Copied to the clipboard.")
+
+
+class _DevNotify(Tool):
+    name = "notify"
+    description = ("Show a short in-app banner (finished a long task, needs "
+                   "attention…).")
+    ui = True
+    params = (ToolParam("text", "string", "Short message to show"),)
+
+    def run(self, ctx, text="", **kw):
+        toast(ctx.page, str(text or "")[:120])
+        return ToolResult.text("Notified the user in-app.")
+
+
+class _DevVibrate(Tool):
+    name = "vibrate"
+    description = "Vibrate the device (light | medium | heavy)."
+    ui = True
+    params = (ToolParam("level", "string", "light | medium | heavy",
+                        required=False),)
+
+    def run(self, ctx, level="light", **kw):
+        haptic(ctx.page, str(level or "light"))
+        return ToolResult.text(f"Vibrated ({level}).")
+
+
+class _DevSetTheme(Tool):
+    name = "set_theme"
+    description = "Switch the app theme: dark, light or system."
+    ui = True
+    params = (ToolParam("mode", "string", "dark | light | system"),)
+
+    def run(self, ctx, mode="", **kw):
+        m = str(mode or "").strip().lower()
+        if m not in ("dark", "light", "system"):
+            return ToolResult.error("mode must be dark, light or system.")
+        app = ctx.app
+        try:
+            app.prefs.theme_mode = m
+            app.store.save_prefs()
+            app.dark = (m == "dark" or (m == "system"
+                        and (ctx.page.platform_brightness == ft.Brightness.DARK)))
+            app.apply_theme()
+            app._render()
+            return ToolResult.text(f"Theme switched to {m}.")
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Could not switch theme: {ex}")
+
+
+class _DevNewChat(Tool):
+    name = "new_chat"
+    description = "Start a fresh TakGroq chat (optionally with a title)."
+    ui = True
+    params = (ToolParam("title", "string", "Title for the new chat",
+                        required=False),)
+
+    def run(self, ctx, title="", **kw):
+        app = ctx.app
+        chat = Chat(id=uuid.uuid4().hex, title=str(title or "")[:48],
+                    created=time.time(), updated=time.time())
+        app.store.save_chat(chat)
+        try:
+            asyncio.ensure_future(app.open_chat(chat))
+            return ToolResult.text(f"Opened a new chat"
+                                   f"{(' — ' + chat.title) if chat.title else ''}.")
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Could not open a chat: {ex}")
+
+
+class DevicePlugin(Plugin):
+    id = "device"
+    name = "Device & app control"
+    icon = ft.Icons.PHONE_ANDROID_ROUNDED
+    description = ("Small device actions: open a URL, copy to the clipboard, "
+                   "in-app banners, vibration, switch theme, start a new "
+                   "chat.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_DevOpenUrl(), _DevClipboard(), _DevNotify(), _DevVibrate(),
+                _DevSetTheme(), _DevNewChat()]
+
+
+# ------------------------------------------------------------------- manager
+class PluginManager:
+    """Registry + safe execution. One instance lives on TakApp."""
+    def __init__(self, store: "Store"):
+        self.store = store
+        self._plugins: dict[str, Plugin] = {}
+        self.load_errors: list[str] = []
+
+    # ---- registry
+    def register(self, plugin: Plugin) -> None:
+        self._plugins[plugin.id] = plugin
+
+    def all(self) -> list[Plugin]:
+        return [self._plugins[k] for k in sorted(self._plugins)]
+
+    def get(self, pid: str) -> Optional[Plugin]:
+        return self._plugins.get(pid)
+
+    def load_external(self) -> None:
+        """User-dropped plugins: <storage>/plugins/*.py exposing PLUGIN."""
+        self.load_errors = []
+        pdir = self.store.dir / "plugins"
+        try:
+            files = sorted(pdir.glob("*.py")) if pdir.is_dir() else []
+        except OSError:
+            files = []
+        import importlib.util as _ilu
+        for f in files:
+            try:
+                sp = _ilu.spec_from_file_location(f"tak_plugin_{f.stem}", f)
+                mod = _ilu.module_from_spec(sp)
+                sp.loader.exec_module(mod)
+                plug = getattr(mod, "PLUGIN", None)
+                if isinstance(plug, Plugin) and plug.id:
+                    self.register(plug)
+                else:
+                    self.load_errors.append(f"{f.name}: no PLUGIN instance")
+            except Exception as ex:  # noqa: BLE001
+                self.load_errors.append(f"{f.name}: {ex}")
+
+    # ---- enable flags + secrets (persisted in prefs, device-local)
+    def is_enabled(self, pid: str) -> bool:
+        p = self.get(pid)
+        if p is None:
+            return False
+        return bool(self.store.prefs.plugins_enabled.get(pid, p.default_on))
+
+    def set_enabled(self, pid: str, on: bool) -> None:
+        d = dict(self.store.prefs.plugins_enabled)
+        d[pid] = bool(on)
+        self.store.prefs.plugins_enabled = d
+        self.store.save_prefs()
+
+    def secrets(self, pid: str) -> dict:
+        return dict(self.store.prefs.plugin_secrets.get(pid) or {})
+
+    def set_secrets(self, pid: str, values: dict) -> None:
+        clean = {str(k): str(v).strip() for k, v in (values or {}).items()
+                 if str(v).strip()}
+        all_secrets = dict(self.store.prefs.plugin_secrets)
+        if clean:
+            all_secrets[pid] = clean
+        else:
+            all_secrets.pop(pid, None)
+        self.store.prefs.plugin_secrets = all_secrets
+        self.store.save_prefs()
+
+    # ---- what the model may call this turn
+    def ready(self) -> list[Plugin]:
+        out = []
+        for p in self.all():
+            if self.is_enabled(p.id) and not p.missing_secrets(self.secrets(p.id)):
+                out.append(p)
+        return out
+
+    def find(self, pid: str, tool_name: str) -> Optional[tuple]:
+        p = self.get(pid)
+        if p is None:
+            return None
+        for t in p.tools():
+            if t.name == tool_name:
+                return (p, t)
+        return None
+
+    def manifest(self) -> list[dict]:
+        """OpenAI function-calling schema for every ready tool."""
+        out = []
+        for p in self.ready():
+            for t in p.tools():
+                out.append({"type": "function", "function": {
+                    "name": f"{p.id}__{t.name}",
+                    "description": t.description,
+                    "parameters": t.schema(),
+                }})
+        return out
+
+    # ---- execution
+    async def execute(self, pid: str, tool_name: str, args: dict,
+                      ctx: ToolContext) -> ToolResult:
+        found = self.find(pid, tool_name)
+        if found is None:
+            return ToolResult.error(f"Unknown tool {pid}.{tool_name}")
+        plugin, tool = found
+        args = args if isinstance(args, dict) else {}
+        missing = [p.name for p in tool.params
+                   if p.required and str(args.get(p.name, "")).strip() == ""]
+        if missing:
+            return ToolResult.error(f"Missing argument(s): {', '.join(missing)}")
+        safe_args = {}
+        for p in tool.params:
+            if p.name in args:
+                v = args[p.name]
+                safe_args[p.name] = (bool(v) if p.type == "boolean"
+                                     else int(v) if p.type == "number"
+                                     else str(v))
+        ctx.secrets = self.secrets(pid)
+        try:
+            if tool.ui:
+                res = tool.run(ctx, **safe_args)
+            else:
+                loop = asyncio.get_running_loop()
+                res = await loop.run_in_executor(
+                    None, lambda: tool.run(ctx, **safe_args))
+            return res if isinstance(res, ToolResult) else ToolResult.text(str(res))
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"{plugin.name} failed: {ex}")
 
 
 # ================================================================== UI helpers
@@ -4828,6 +5705,15 @@ class TakApp:
         self.search_query: str = ""        # v1.3: chats-page search
         self.chat_selection: set = set()  # v1.3: multi-select chat ids
         self._models_loading: bool = False  # v1.4: model list fetch in flight
+        # v1.6 plugin system: registry + builtins + user-dropped plugins
+        self.plugins = PluginManager(self.store)
+        for _p in (WorkspacePlugin(), WebPlugin(), GitHubPlugin(),
+                   GmailPlugin(), DevicePlugin()):
+            self.plugins.register(_p)
+        try:
+            self.plugins.load_external()
+        except Exception:  # noqa: BLE001
+            pass
 
         page.title = f"{APP_NAME} {APP_VERSION}"
         try:
