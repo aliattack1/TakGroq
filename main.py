@@ -8318,7 +8318,7 @@ class ChatScreen:
                     ft.Row([
                         ft.Text("Templates", size=16, weight=ft.FontWeight.W_700),
                         ft.Container(expand=True),
-                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=TS_TITLE_LG,
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=TS_TITLE_LG, tooltip="Close",
                                       on_click=lambda e: _close_sheet()),
                     ], spacing=4),
                     ft.Divider(height=1),
@@ -9025,7 +9025,7 @@ class ChatScreen:
                         ft.Text("Workspace files", size=16,
                                 weight=ft.FontWeight.W_700),
                         ft.Container(expand=True),
-                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18,
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18, tooltip="Close",
                                       on_click=lambda e: _close()),
                     ], spacing=4),
                     ft.Divider(height=1),
@@ -9549,7 +9549,8 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         n_sch = len(schedules_by_chat.get(c.id, []))
         leading = _avatar_circle(
             c.id or c.title, c.title or "", dark, size=40,
-            icon=ft.Icons.PUSH_PIN if c.pinned else None)
+            icon=(ft.Icons.CHECK if selected else
+                  (ft.Icons.PUSH_PIN if c.pinned else None)))
         folder_name = app.store.chat_folder_name(c.folder_id)
 
         def _menu() -> ft.PopupMenuButton:
@@ -9721,9 +9722,10 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 _menu(),
             ], spacing=12),
             padding=ft.Padding.symmetric(vertical=8, horizontal=12),
-            bgcolor=(ft.Colors.with_opacity(0.14, ft.Colors.SECONDARY) if selected else
+            bgcolor=(ft.Colors.with_opacity(0.14, ACCENT if dark else ACCENT_DARK)
+                     if selected else
                      (ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW)),
-            border=ft.Border.all(1.5, ft.Colors.SECONDARY) if selected else None,
+            border=ft.Border.all(1.5, ACCENT if dark else ACCENT_DARK) if selected else None,
             border_radius=R_CARD, ink=True,
             animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
             on_click=(lambda e, cc=c: _toggle_select(cc.id)) if selection
@@ -10642,7 +10644,8 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         expand=True,
         content=ft.Column([
             ft.AppBar(
-                leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                leading=ft.IconButton(
+                icon=ft.Icons.ARROW_BACK, tooltip="Back",
                                       on_click=lambda e: app.back()),
                 title=ft.Text("Settings", weight=ft.FontWeight.W_600),
                 center_title=True, bgcolor=ft.Colors.SURFACE,
@@ -10763,7 +10766,8 @@ def build_studio_page(app: "TakApp") -> ft.Control:
             expand=True,
             content=ft.Column([
                 ft.AppBar(
-                    leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                    leading=ft.IconButton(
+                icon=ft.Icons.ARROW_BACK, tooltip="Back",
                                           on_click=lambda e: app.back()),
                     title=ft.Text("Plugin Studio — code",
                                   weight=ft.FontWeight.W_600),
@@ -11081,7 +11085,8 @@ def build_studio_page(app: "TakApp") -> ft.Control:
         expand=True,
         content=ft.Column([
             ft.AppBar(
-                leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                leading=ft.IconButton(
+                icon=ft.Icons.ARROW_BACK, tooltip="Back",
                                       on_click=lambda e: app.back()),
                 title=ft.Text("Plugin Studio", weight=ft.FontWeight.W_600),
                 center_title=True, bgcolor=ft.Colors.SURFACE,
@@ -12326,7 +12331,8 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
         expand=True,
         content=ft.Column([
             ft.AppBar(
-                leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                leading=ft.IconButton(
+                icon=ft.Icons.ARROW_BACK, tooltip="Back",
                                       on_click=lambda e: app.back()),
                 title=ft.Text("Widgets", weight=ft.FontWeight.W_600),
                 center_title=True, bgcolor=ft.Colors.SURFACE,
@@ -12576,7 +12582,7 @@ class TakApp:
                     _sheet_grabber(),
                     ft.Row([
                         ft.Container(expand=True),
-                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=20,
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=20, tooltip="Close",
                                       on_click=lambda e: _close()),
                     ], spacing=4),
                     *content_rows,
@@ -13343,8 +13349,8 @@ class TakApp:
                         ft.Text("Choose a model", size=TS_TITLE_MD,
                                 weight=ft.FontWeight.W_700),
                         ft.Container(expand=True),
-                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18,
-                                      tooltip="Close", on_click=lambda e: _close()),
+                        ft.IconButton(icon=ft.Icons.CLOSE, icon_size=18, tooltip="Close",
+                                      on_click=lambda e: _close()),
                     ], spacing=8),
                     ft.Container(
                         padding=ft.Padding.symmetric(horizontal=4),
@@ -13697,7 +13703,8 @@ class TakApp:
             )
 
         return ft.AppBar(
-            leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+            leading=ft.IconButton(
+                icon=ft.Icons.ARROW_BACK, tooltip="Back",
                                   on_click=lambda e: self.back()),
             title=ft.Row([
                 _avatar_circle(chat.id or chat.title, chat.title or "C",
