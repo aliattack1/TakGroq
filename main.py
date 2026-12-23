@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -2870,6 +2870,37 @@ class _PwStrength(Tool):
             f"Offline brute force at 10 billion guesses/s: {time_txt}.")
 
 
+class _PwPwned(Tool):
+    name = "pwned_check"
+    description = ("Has this password appeared in known data breaches? "
+                   "Checks haveibeenpwned's k-anonymity API — only a 5-"
+                   "character hash prefix leaves the device, never the "
+                   "password itself.")
+    params = (ToolParam("text", "string", "Password to check"),)
+
+    def run(self, ctx, text="", **kw):
+        import hashlib as _hl
+        pw = str(text or "")
+        if not pw:
+            return ToolResult.error("Give the password to check.")
+        sha1 = _hl.sha1(pw.encode("utf-8"), usedforsecurity=False) \
+            .hexdigest().upper()
+        st, j = _http_json(
+            "https://api.pwnedpasswords.com/range/" + sha1[:5], timeout=12)
+        if st != 200 or not isinstance(j, str):
+            return ToolResult.error(f"Breach-check service said HTTP "
+                                    f"{st}.")
+        for line in j.splitlines():
+            suffix, count = (line.split(":") + ["0"])[:2]
+            if suffix.strip() == sha1[5:]:
+                n = int(count.strip() or 0)
+                return ToolResult.text(
+                    f"⚠ Found in known breaches {n:,} times — this "
+                    "password is NOT safe to use.", pwned=True, count=n)
+        return ToolResult.text("Good news: not found in any known breach "
+                               "database.", pwned=False)
+
+
 class PasswordsPlugin(Plugin):
     id = "passwords"
     name = "Passwords"
@@ -2879,7 +2910,7 @@ class PasswordsPlugin(Plugin):
     version = "1.0.0"
 
     def tools(self):
-        return [_PwGen(), _PwPhrase(), _PwStrength()]
+        return [_PwGen(), _PwPhrase(), _PwStrength(), _PwPwned()]
 
 
 # ================================================================ color plugin
@@ -4438,7 +4469,7 @@ class _ExpList(Tool):
     name = "expense_list"
     description = "Recent expenses (newest first)."
     params = (ToolParam("limit", "number", "How many (default 15)",
-                        required=False))
+                        required=False),)
 
     def run(self, ctx, limit=15, **kw):
         expenses = _pdata_load(ctx.app, "expenses", [])
@@ -4460,7 +4491,7 @@ class _ExpSummary(Tool):
     description = ("Totals by category for a month (default this month) "
                    "with budget progress if a budget is set.")
     params = (ToolParam("month", "string", "YYYY-MM (default current)",
-                        required=False))
+                        required=False),)
 
     def run(self, ctx, month="", **kw):
         expenses = _pdata_load(ctx.app, "expenses", [])
@@ -4654,7 +4685,7 @@ class _CardsQuiz(Tool):
                    "answers. Ask them one by one; grade each reply with "
                    "card_check.")
     params = (ToolParam("n", "number", "Questions (default 5, max 10)",
-                        required=False))
+                        required=False),)
 
     def run(self, ctx, n=5, **kw):
         cards = _pdata_load(ctx.app, "flashcards", [])
@@ -5959,6 +5990,439 @@ class ChatsearchPlugin(Plugin):
 
     def tools(self):
         return [_ChatSearch()]
+
+
+# ============================================ v1.8 · entertainment, sky & faith
+# ----------------------------------------------------------------- fun plugin
+class _Joke(Tool):
+    name = "joke"
+    description = "A random safe joke (JokeAPI)."
+
+    def run(self, ctx, **kw):
+        st, j = _http_json(
+            "https://v2.jokeapi.dev/joke/Any?safe-mode&type=single,twopart",
+            timeout=10)
+        if st != 200 or not isinstance(j, dict) or j.get("error"):
+            return ToolResult.error("Joke service unavailable — try again.")
+        if j.get("type") == "single":
+            return ToolResult.text(str(j.get("joke") or "").strip())
+        return ToolResult.text(f"{j.get('setup')}\n→ {j.get('delivery')}")
+
+
+class _Quote(Tool):
+    name = "quote"
+    description = "A random famous quote with its author (ZenQuotes)."
+
+    def run(self, ctx, **kw):
+        st, j = _http_json("https://zenquotes.io/api/random", timeout=10)
+        if st != 200 or not isinstance(j, list) or not j:
+            return ToolResult.error("Quote service unavailable — try "
+                                    "again.")
+        q = j[0]
+        return ToolResult.text(f"\"{q.get('q', '')}\"\n  — {q.get('a', '')}")
+
+
+class _Trivia(Tool):
+    name = "trivia"
+    description = ("A random trivia question (Open Trivia DB). Ask it, "
+                   "then reveal/grade the answer from the hidden key.")
+    params = (ToolParam("category", "string",
+                        "Optional category id 9-32 (see OpenTDB)",
+                        required=False),)
+
+    def run(self, ctx, category="", **kw):
+        import html as _html
+        # OpenTDB returns HTML-escaped text; we unescape below
+        url = "https://opentdb.com/api.php?amount=1"
+        if str(category or "").strip().isdigit():
+            url += "&category=" + str(int(str(category).strip()))
+        st, j = _http_json(url, timeout=10)
+        results = j.get("results") if isinstance(j, dict) else None
+        if st != 200 or not results:
+            return ToolResult.error("Trivia service unavailable — try "
+                                    "again.")
+        r = results[0]
+        q = _html.unescape(str(r.get("question") or ""))
+        correct = _html.unescape(str(r.get("correct_answer") or ""))
+        wrong = [_html.unescape(x) for x in (r.get("incorrect_answers") or [])]
+        opts = wrong + [correct]
+        _rnd.shuffle(opts)
+        letters = "ABCD"
+        shown = "\n".join(f"{letters[i]}) {o}" for i, o in enumerate(opts))
+        key = letters[opts.index(correct)]
+        return ToolResult.text(
+            f"Category: {r.get('category', '?')} · {r.get('difficulty', '?')}\n"
+            f"{q}\n{shown}\nCorrect: {key} ({correct}) — ask the user "
+            "first, then grade their reply.")
+
+
+class _Magic8(Tool):
+    name = "magic_8ball"
+    description = "Ask the magic 8-ball a yes/no question."
+    params = (ToolParam("question", "string", "Your yes/no question"),)
+
+    ANSWERS = ("It is certain", "It is decidedly so", "Without a doubt",
+               "Yes definitely", "You may rely on it", "As I see it, yes",
+               "Most likely", "Outlook good", "Yes", "Signs point to yes",
+               "Reply hazy, try again", "Ask again later",
+               "Better not tell you now", "Cannot predict now",
+               "Concentrate and ask again", "Don't count on it",
+               "My reply is no", "My sources say no",
+               "Outlook not so good", "Very doubtful")
+
+    def run(self, ctx, question="", **kw):
+        q = str(question or "").strip()
+        if not q:
+            return ToolResult.error("Ask a question first.")
+        return ToolResult.text(f"🎱 {_sec.choice(self.ANSWERS)}.")
+
+
+class FunPlugin(Plugin):
+    id = "fun"
+    name = "Fun & games"
+    icon = ft.Icons.EMOJI_EMOTIONS
+    description = ("Jokes, famous quotes, trivia questions and the magic "
+                   "8-ball.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_Joke(), _Quote(), _Trivia(), _Magic8()]
+
+
+# --------------------------------------------------------------- music plugin
+class _MusicSearch(Tool):
+    name = "music_search"
+    description = ("Find songs/albums: title, artist, album and a 30s "
+                   "preview link (Apple iTunes search).")
+    params = (ToolParam("query", "string", "Song, artist or album"),
+              ToolParam("limit", "number", "Results (default 5, max 10)",
+                        required=False))
+
+    def run(self, ctx, query="", limit=5, **kw):
+        q = str(query or "").strip()
+        if not q:
+            return ToolResult.error("Search for what?")
+        try:
+            n = max(1, min(10, int(limit)))
+        except (TypeError, ValueError):
+            n = 5
+        st, j = _http_json("https://itunes.apple.com/search?term="
+                           + urllib.parse.quote(q)
+                           + f"&limit={n}&entity=song")
+        results = j.get("results") if isinstance(j, dict) else None
+        if st != 200 or not results:
+            return ToolResult.text(f"No results for '{query}'.")
+        rows = []
+        for r in results:
+            line = f"{r.get('trackName', '?')} — {r.get('artistName', '?')}"
+            if r.get("collectionName"):
+                line += f" · {r['collectionName']}"
+            if r.get("previewUrl"):
+                line += f"\n  preview: {r['previewUrl']}"
+            rows.append(line)
+        return ToolResult.text("\n".join(rows))
+
+
+class MusicPlugin(Plugin):
+    id = "music"
+    name = "Music search"
+    icon = ft.Icons.MUSIC_NOTE
+    description = ("Look up songs: artist, album and a 30-second preview "
+                   "link (iTunes).")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_MusicSearch()]
+
+
+# ------------------------------------------------------------- sunmoon plugin
+def _geocode_first(place: str):
+    """Nominatim first hit (lat, lon, display) or (None, None, reason)."""
+    st, j = _http_json(
+        "https://nominatim.openstreetmap.org/search?q="
+        + urllib.parse.quote(str(place)) + "&format=json&limit=1",
+        headers={"Accept-Language": "en"})
+    if st != 200 or not isinstance(j, list):
+        return None, None, f"geocoder said HTTP {st}"
+    if not j:
+        return None, None, f"couldn't find '{place}'"
+    hit = j[0]
+    return str(hit.get("lat", "")), str(hit.get("lon", "")), str(hit.get("display_name", ""))
+
+
+class _SunTimes(Tool):
+    name = "sun_times"
+    description = ("Sunrise, sunset and day length for a place "
+                   "(sunrise-sunset.org).")
+    params = (ToolParam("place", "string", "City or address"),
+              ToolParam("date", "string", "YYYY-MM-DD (default today)",
+                        required=False))
+
+    def run(self, ctx, place="", date="", **kw):
+        p = str(place or "").strip()
+        if not p:
+            return ToolResult.error("Which place?")
+        d = str(date or "").strip()
+        if d and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", d):
+            return ToolResult.error("Date should be YYYY-MM-DD.")
+        lat, lon, where = _geocode_first(p)
+        if lat is None:
+            return ToolResult.error(f"Couldn't locate '{p}' ({where}).")
+        url = ("https://api.sunrise-sunset.org/json?lat=" + lat
+               + "&lng=" + lon + "&formatted=0"
+               + (f"&date={d}" if d else ""))
+        st, j = _http_json(url, timeout=12)
+        res = j.get("results") if isinstance(j, dict) else None
+        if st != 200 or not res:
+            return ToolResult.error(f"Sun service said HTTP {st}.")
+
+        def _fmt(iso: str) -> str:
+            try:
+                dt = _dt.datetime.fromisoformat(iso)
+                return dt.strftime("%H:%M") + " local"
+            except ValueError:
+                return iso or "?"
+        day = res.get("day_length")
+        hours = int(day) // 3600 if day else 0
+        mins = (int(day) % 3600) // 60 if day else 0
+        return ToolResult.text(
+            f"{where}\n"
+            f"Sunrise {_fmt(res.get('sunrise', ''))} · "
+            f"sunset {_fmt(res.get('sunset', ''))}\n"
+            f"Day length {hours}h {mins}m · solar noon "
+            f"{_fmt(res.get('solar_noon', ''))}")
+
+
+class _MoonPhase(Tool):
+    name = "moon_phase"
+    description = "Moon phase and illumination for a date (default today)."
+    params = (ToolParam("date", "string", "YYYY-MM-DD (default today)",
+                        required=False),)
+
+    PHASES = ("New moon", "Waxing crescent", "First quarter",
+              "Waxing gibbous", "Full moon", "Waning gibbous",
+              "Last quarter", "Waning crescent")
+
+    def run(self, ctx, date="", **kw):
+        d = str(date or "").strip()
+        if d:
+            ymd = _parse_ymd(d)
+            if ymd is None:
+                return ToolResult.error("Date should be YYYY-MM-DD.")
+            day = _dt.date(*ymd)
+        else:
+            day = _dt.date.today()
+        jd = _jd_greg(day.year, day.month, day.day) + 0.5
+        synodic = 29.53058867
+        age = (jd - 2451550.1) % synodic
+        idx = int(age / synodic * 8 + 0.5) % 8
+        illum = (1 - _m.cos(2 * _m.pi * age / synodic)) / 2
+        icons = ("🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘")
+        return ToolResult.text(
+            f"{icons[idx]} {self.PHASES[idx]} — {illum * 100:.0f}% "
+            f"illuminated (moon age {age:.1f} days) on {day.isoformat()}",
+            phase=self.PHASES[idx])
+
+
+class SunmoonPlugin(Plugin):
+    id = "sunmoon"
+    name = "Sun & moon"
+    icon = ft.Icons.DARK_MODE
+    description = ("Sunrise/sunset times for any place and moon phase "
+                   "with illumination.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_SunTimes(), _MoonPhase()]
+
+
+# ------------------------------------------------------------- prayers plugin
+class _PrayerTimes(Tool):
+    name = "prayer_times"
+    description = ("Daily Muslim prayer times for a city (Aladhan API): "
+                   "Fajr, Dhuhr, Asr, Maghrib, Isha. Country helps "
+                   "disambiguate the city.")
+    params = (ToolParam("city", "string", "e.g. Isfahan"),
+              ToolParam("country", "string", "e.g. Iran",
+                        required=False))
+
+    def run(self, ctx, city="", country="", **kw):
+        c = str(city or "").strip()
+        if not c:
+            return ToolResult.error("Which city?")
+        url = ("https://api.aladhan.com/v1/timingsByCity?city="
+               + urllib.parse.quote(c))
+        cc = str(country or "").strip()
+        if cc:
+            url += "&country=" + urllib.parse.quote(cc)
+        st, j = _http_json(url, timeout=12)
+        data = j.get("data") if isinstance(j, dict) else None
+        if st != 200 or not isinstance(data, dict):
+            return ToolResult.error(f"Prayer-time service said HTTP "
+                                    f"{st} — try city + country.")
+        timings = data.get("timings", {}) or {}
+        date = (data.get("date") or {}).get("readable", "")
+        order = ("Fajr", "Sunrise", "Dhuhr", "Asr", "Sunset",
+                 "Maghrib", "Isha")
+        rows = [f"{k}: {str(timings.get(k, '')).split(' ')[0]}"
+                for k in order if timings.get(k)]
+        return ToolResult.text(
+            (f"{c}" + (f", {cc}" if cc else "") +
+             (f" — {date}" if date else "")
+             + "\n" + "\n".join(rows)))
+
+
+class PrayersPlugin(Plugin):
+    id = "prayers"
+    name = "Prayer times"
+    icon = ft.Icons.MOSQUE
+    description = "Daily prayer times (Fajr..Isha) for any city (Aladhan)."
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_PrayerTimes()]
+
+
+# --------------------------------------------------------------- world plugin
+class _WorldClock(Tool):
+    name = "world_clock"
+    description = ("Current time in several cities at once "
+                   "(comma-separated, IANA zones on device). e.g. "
+                   "'Tehran, London, New York, Tokyo'.")
+    params = (ToolParam("cities", "string", "Cities to show"),)
+
+    def run(self, ctx, cities="", **kw):
+        if _ZoneInfo is None:
+            return ToolResult.error("Time-zone data isn't available on "
+                                    "this build — use the time plugin's "
+                                    "offset conversion instead.")
+        names = [x.strip() for x in str(cities or "").split(",")
+                 if x.strip()]
+        if not names:
+            return ToolResult.error("Which cities? e.g. Tehran, London, "
+                                    "New York")
+        _ZONE_HINTS = {"tehran": "Asia/Tehran", "london": "Europe/London",
+                       "paris": "Europe/Paris", "berlin": "Europe/Berlin",
+                       "moscow": "Europe/Moscow", "dubai": "Asia/Dubai",
+                       "new york": "America/New_York",
+                       "los angeles": "America/Los_Angeles",
+                       "chicago": "America/Chicago",
+                       "toronto": "America/Toronto",
+                       "saopaulo": "America/Sao_Paulo",
+                       "tokyo": "Asia/Tokyo", "seoul": "Asia/Seoul",
+                       "beijing": "Asia/Shanghai",
+                       "shanghai": "Asia/Shanghai",
+                       "singapore": "Asia/Singapore",
+                       "delhi": "Asia/Kolkata", "mumbai": "Asia/Kolkata",
+                       "sydney": "Australia/Sydney",
+                       "auckland": "Pacific/Auckland", "cairo": "Africa/Cairo",
+                       "istanbul": "Europe/Istanbul", "isfahan": "Asia/Tehran"}
+        rows = []
+        now = _dt.datetime.now(_dt.timezone.utc)
+        for name in names[:8]:
+            zone = None
+            try:
+                zone = _ZoneInfo(_ZONE_HINTS.get(name.lower(), name
+                                                 .title().replace(" ", "_")))
+            except Exception:  # noqa: BLE001
+                zone = None
+            if zone is None:
+                rows.append(f"{name}: (unknown time zone — use an IANA "
+                            "name like Asia/Tehran)")
+                continue
+            local = now.astimezone(zone)
+            rows.append(f"{name}: {local.strftime('%Y-%m-%d %H:%M')} "
+                        f"({local.strftime('%A')})")
+        return ToolResult.text("\n".join(rows))
+
+
+class WorldPlugin(Plugin):
+    id = "world"
+    name = "World clock"
+    icon = ft.Icons.ACCESS_TIME
+    description = ("Current time in several cities at once — perfect for "
+                   "planning calls across time zones.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_WorldClock()]
+
+
+# ----------------------------------------------------------- bookmarks plugin
+class _BmAdd(Tool):
+    name = "bookmark_add"
+    description = ("Save a link to read later (persistent list, shared "
+                   "across chats).")
+    params = (ToolParam("url", "string", "The http(s) URL"),
+              ToolParam("title", "string", "Short title", required=False))
+
+    def run(self, ctx, url="", title="", **kw):
+        u = str(url or "").strip()
+        if not _ok_url(u):
+            if "." in u and " " not in u:
+                u = "https://" + u
+            else:
+                return ToolResult.error("That doesn't look like a URL.")
+        bm = _pdata_load(ctx.app, "bookmarks", [])
+        if not isinstance(bm, list):
+            bm = []
+        entry = {"id": uuid.uuid4().hex[:6], "url": u[:600],
+                 "title": str(title or "")[:80], "ts": time.time()}
+        bm.append(entry)
+        if not _pdata_save(ctx.app, "bookmarks", bm):
+            return ToolResult.error("Couldn't save the bookmark.")
+        return ToolResult.text(f"Bookmarked: {entry['title'] or u}",
+                               id=entry["id"])
+
+
+class _BmList(Tool):
+    name = "bookmarks_list"
+    description = "All saved bookmarks (newest last)."
+
+    def run(self, ctx, **kw):
+        bm = _pdata_load(ctx.app, "bookmarks", [])
+        if not isinstance(bm, list) or not bm:
+            return ToolResult.text("No bookmarks saved yet.")
+        rows = [f"[{b.get('id')}] {b.get('title') or b.get('url', '')}"
+                f"\n  {b.get('url', '')}"
+                for b in bm[-25:]]
+        return ToolResult.text("\n".join(rows))
+
+
+class _BmRemove(Tool):
+    name = "bookmark_remove"
+    description = "Delete a bookmark by id."
+    danger = True
+    params = (ToolParam("id", "string", "Bookmark id"),)
+
+    def run(self, ctx, id="", **kw):
+        bm = _pdata_load(ctx.app, "bookmarks", [])
+        if not isinstance(bm, list):
+            bm = []
+        bid = str(id or "").strip().lower()
+        keep = [b for b in bm if str(b.get("id", "")).lower() != bid]
+        if len(keep) == len(bm):
+            return ToolResult.error(f"No bookmark with id '{id}'.")
+        _pdata_save(ctx.app, "bookmarks", keep)
+        return ToolResult.text(f"Removed bookmark [{bid}].")
+
+
+class BookmarksPlugin(Plugin):
+    id = "bookmarks"
+    name = "Read-later bookmarks"
+    icon = ft.Icons.BOOKMARK
+    description = ("Save links to read later; list and remove them any "
+                   "time.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_BmAdd(), _BmList(), _BmRemove()]
 
 
 # --------------------------------------------------------------- github plugin
@@ -10060,8 +10524,18 @@ class TakApp:
                    TodosPlugin(), RemindersPlugin(), WeatherPlugin(),
                    NewsPlugin(), WikipediaPlugin(), DictionaryPlugin(),
                    TranslatePlugin(), CurrencyPlugin(), CryptoPlugin(),
-                   QrPlugin(), GeoPlugin(), HttpPlugin(),
-                   ShortenPlugin()):
+                   QrPlugin(), GeoPlugin(), HttpPlugin(), ShortenPlugin(),
+                   CalendarsPlugin(), EventsPlugin(), HabitsPlugin(),
+                   ExpensesPlugin(), SubscriptionsPlugin(),
+                   FlashcardsPlugin(), CountryPlugin(), BooksPlugin(),
+                   RecipesPlugin(), HolidaysPlugin(), NumbersPlugin(),
+                   GpaPlugin(), RegexPlugin(), HashesPlugin(),
+                   SubnetPlugin(), NetworkPlugin(), RssPlugin(),
+                   LoremPlugin(), DiffPlugin(), AnalysisPlugin(),
+                   FinancePlugin(), ShoppingPlugin(), HealthPlugin(),
+                   ChatsearchPlugin(), FunPlugin(), MusicPlugin(),
+                   SunmoonPlugin(), PrayersPlugin(), WorldPlugin(),
+                   BookmarksPlugin()):
             self.plugins.register(_p)
         try:
             self.plugins.load_external()
