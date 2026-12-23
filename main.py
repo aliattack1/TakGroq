@@ -11503,6 +11503,20 @@ def widget_limits_stats(app) -> dict:
             "has_window": bool(u.limit_requests or u.limit_tokens)}
 
 
+def _widget_ago(epoch: float) -> str:
+    """Human label for a past timestamp: 'just now', '4m ago', …"""
+    if not epoch:
+        return "never"
+    secs = max(0.0, time.time() - epoch)
+    if secs < 60:
+        return "just now"
+    if secs < 5400:
+        return f"{int(secs // 60)}m ago"
+    if secs < 129600:
+        return f"{int(secs // 3600)}h ago"
+    return time.strftime("%d %b", time.localtime(epoch))
+
+
 def widget_status_stats(app) -> dict:
     """One glance at everything: key, model, busy state, waiting work."""
     queue_rows = widget_queue_stats(app)
@@ -11528,7 +11542,7 @@ def widget_status_stats(app) -> dict:
             "queue_total": sum(r["count"] for r in queue_rows),
             "next_schedule": next_in,
             "streaming": bool(cs is not None and cs.streaming),
-            "limits_synced": fmt_next_run(u.updated) if u.updated else "never",
+            "limits_synced": _widget_ago(u.updated),
             "attention": (not app.prefs.api_key)}
 
 
@@ -11611,6 +11625,461 @@ async def widget_send_prompt(app, chat_id: str, text: str) -> str:
         return "error:" + str(ex)
     finally:
         app.scheduler.busy_chats.discard(chat.id)
+
+
+# ================================================================== widgets
+def build_widgets_page(app: "TakApp") -> ft.Control:
+    """v1.10 Widgets dashboard: queue, schedules, limits, quick prompt and
+    overall status — everything the app is doing, at a glance."""
+    page = app.page
+    dark = app.dark
+    accent = ACCENT if dark else ACCENT_DARK
+    queue_rows = widget_queue_stats(app)
+    sched_rows = widget_schedule_stats(app, 3)
+    lim = widget_limits_stats(app)
+    st = widget_status_stats(app)
+
+    def card(*controls) -> ft.Container:
+        return ft.Container(
+            content=ft.Column(list(controls), spacing=12),
+            padding=ft.Padding.all(16),
+            bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
+            border_radius=R_CARD,
+        )
+
+    def section(icon: str, title: str, *controls) -> ft.Column:
+        return ft.Column([
+            ft.Row([
+                ft.Icon(icon, size=14, color=accent),
+                ft.Text(title.upper(), size=TS_LABEL_SM,
+                        weight=ft.FontWeight.W_700, color=accent),
+            ], spacing=6),
+            *controls,
+        ], spacing=8)
+
+    def _rend():
+        app._render()
+
+    def _chip(text: str, color) -> ft.Container:
+        return ft.Container(
+            content=ft.Text(text, size=TS_LABEL_SM, weight=ft.FontWeight.W_700,
+                            color=color),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            bgcolor=ft.Colors.with_opacity(0.12, color),
+            border_radius=R_FULL,
+        )
+
+    def _oneline(text: str, n: int = 90) -> str:
+        line = " ".join(str(text or "").split())
+        return line[:n] + ("…" if len(line) > n else "")
+
+    def _empty(icon: str, text: str) -> ft.Row:
+        return ft.Row([
+            ft.Icon(icon, size=18, color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.Text(text, size=TS_BODY_MD, expand=True,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+    # ================================================== 1 · status widget
+    def _tile(icon: str, value: str, label: str) -> ft.Container:
+        return ft.Container(
+            expand=True,
+            padding=ft.Padding.all(12),
+            bgcolor=(ft.Colors.SURFACE_CONTAINER_HIGH if dark
+                     else ft.Colors.SURFACE_CONTAINER),
+            border_radius=R_FIELD,
+            content=ft.Column([
+                ft.Row([
+                    ft.Icon(icon, size=15, color=accent),
+                    ft.Text(value, size=TS_TITLE_SM, weight=ft.FontWeight.W_700,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                            expand=True),
+                ], spacing=6),
+                ft.Text(label.upper(), size=TS_LABEL_SM,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+            ], spacing=4, tight=True),
+        )
+
+    ok_color = ft.Colors.ERROR if st["attention"] else ft.Colors.SECONDARY
+    status_card = card(
+        ft.Row([
+            ft.Icon(ft.Icons.WARNING_ROUNDED if st["attention"]
+                    else ft.Icons.CHECK_CIRCLE_ROUNDED,
+                    size=26, color=ok_color),
+            ft.Column([
+                ft.Text("Needs attention" if st["attention"] else "All good",
+                        size=TS_TITLE_MD, weight=ft.FontWeight.W_700),
+                ft.Text(("Add your API key in Settings"
+                         if st["attention"]
+                         else ("Reply streaming now" if st["streaming"]
+                               else "Idle — ready when you are")),
+                        size=TS_BODY_SM,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=2, expand=True),
+        ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        ft.Row([
+            _tile(ft.Icons.SMART_TOY_OUTLINED, st["model"], "Model"),
+            _tile(ft.Icons.FORUM_OUTLINED, str(st["chats"]), "Chats"),
+            _tile(ft.Icons.EXTENSION, str(st["plugins_on"]), "Plugins on"),
+        ], spacing=8),
+        ft.Row([
+            _tile(ft.Icons.INBOX_OUTLINED, str(st["queue_total"]), "Waiting"),
+            _tile(ft.Icons.SCHEDULE_SEND, st["next_schedule"] or "—",
+                  "Next run"),
+            _tile(ft.Icons.SPEED, st["limits_synced"], "Limits synced"),
+        ], spacing=8),
+    )
+
+    # ================================================== 2 · queue widget
+    queue_kids: list = []
+    q_total = sum(r["count"] for r in queue_rows)
+    if queue_rows:
+        for r in queue_rows[:4]:
+            queue_kids.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=20,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Column([
+                        ft.Row([
+                            ft.Text(r["title"], size=TS_BODY_MD,
+                                    weight=ft.FontWeight.W_600,
+                                    max_lines=1, expand=True,
+                                    overflow=ft.TextOverflow.ELLIPSIS),
+                            _chip(str(r["count"]),
+                                  ft.Colors.SECONDARY if r["count"] < 5
+                                  else accent),
+                        ], spacing=8),
+                        ft.Text(_oneline(r["preview"], 72), size=TS_BODY_SM,
+                                max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                                color=ft.Colors.ON_SURFACE_VARIANT),
+                    ], spacing=2, expand=True),
+                    ft.Icon(ft.Icons.CHEVRON_RIGHT, size=18,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ink=True, border_radius=R_FIELD,
+                on_click=lambda e, cid=r["chat_id"]:
+                asyncio.ensure_future(app.open_chat_by_id(cid)),
+                padding=ft.Padding.symmetric(vertical=4, horizontal=6),
+            ))
+        queue_kids.append(ft.Row([
+            ft.Text(f"{q_total} waiting across {len(queue_rows)} "
+                    f"chat{'s' if len(queue_rows) != 1 else ''}",
+                    size=TS_BODY_SM, expand=True,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.TextButton(
+                content=ft.Text("Clear all", color=ft.Colors.ERROR),
+                on_click=lambda e: confirm_dialog(
+                    page, "Clear every queued message?",
+                    f"{q_total} waiting message{'s' if q_total != 1 else ''} "
+                    "will be removed from all chats. Already-sent history "
+                    "is kept.",
+                    on_yes=lambda: _clear_queues(), danger=True)),
+        ], spacing=8))
+    else:
+        queue_kids.append(_empty(
+            ft.Icons.INBOX_OUTLINED,
+            "Nothing waiting — messages sent while a reply streams "
+            "pile up here."))
+
+    def _clear_queues():
+        n = widget_clear_all_queues(app)
+        toast(page, f"Cleared {n} queued message{'s' if n != 1 else ''}")
+        _rend()
+
+    queue_card = card(
+        ft.Row([
+            ft.Icon(ft.Icons.INBOX, size=20, color=accent),
+            ft.Text("Queued messages", size=TS_TITLE_SM,
+                    weight=ft.FontWeight.W_700, expand=True),
+            _chip(str(q_total), accent) if q_total else None,
+        ], spacing=8),
+        *queue_kids,
+    )
+
+    # ================================================== 3 · schedules widget
+    KIND_LABEL = {"once": "Once", "daily": "Daily", "weekly": "Weekly"}
+    sched_kids: list = []
+    if sched_rows:
+        for r in sched_rows:
+            sch = r["schedule"]
+            sched_kids.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.SCHEDULE_SEND, size=20, color=accent),
+                    ft.Column([
+                        ft.Text(_oneline(sch.message, 60), size=TS_BODY_MD,
+                                weight=ft.FontWeight.W_600, max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Text(f"{r['title']} · {r['when']}",
+                                size=TS_BODY_SM,
+                                color=ft.Colors.ON_SURFACE_VARIANT,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS),
+                    ], spacing=2, expand=True),
+                    _chip(KIND_LABEL.get(sch.kind, sch.kind),
+                          ft.Colors.SECONDARY),
+                ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ink=True, border_radius=R_FIELD,
+                on_click=lambda e: app.open_schedules(),
+                padding=ft.Padding.symmetric(vertical=4, horizontal=6),
+            ))
+        sched_kids.append(ft.Row([
+            ft.Text(f"{len(sched_rows)} shown · tap to manage",
+                    size=TS_BODY_SM, expand=True,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.TextButton(content=ft.Text("All schedules"),
+                          on_click=lambda e: app.open_schedules()),
+        ], spacing=8))
+    else:
+        sched_kids.append(_empty(
+            ft.Icons.SCHEDULE_SEND,
+            "No scheduled messages — set one and it fires on time."))
+        sched_kids.append(ft.Row([
+            ft.OutlinedButton(
+                content=ft.Text("Schedule a message"),
+                icon=ft.Icons.ADD,
+                style=ft.ButtonStyle(
+                    shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+                on_click=lambda e: app.open_schedules()),
+        ]))
+    sched_card = card(
+        ft.Row([
+            ft.Icon(ft.Icons.SCHEDULE, size=20, color=accent),
+            ft.Text("Scheduled messages", size=TS_TITLE_SM,
+                    weight=ft.FontWeight.W_700, expand=True),
+            _chip(str(len(sched_rows)), accent) if sched_rows else None,
+        ], spacing=8),
+        *sched_kids,
+    )
+
+    # ================================================== 4 · limits widget
+    def _bar(label: str, used: int, limit: int, remaining: int,
+             reset: float, icon: str) -> ft.Column:
+        frac = (used / limit) if limit else 0.0
+        frac = max(0.0, min(1.0, frac))
+        color = (ft.Colors.ERROR if frac > 0.9
+                 else ft.Colors.SECONDARY if frac > 0.6 else accent)
+        reset_txt = (" · resets " + fmt_next_run(reset)) if reset else ""
+        return ft.Column([
+            ft.Row([
+                ft.Icon(icon, size=15, color=color),
+                ft.Text(label, size=TS_BODY_MD, expand=True),
+                ft.Text(f"{used:,} / {limit:,}{reset_txt}", size=TS_BODY_SM,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=8),
+            ft.ProgressBar(value=frac, color=color, bar_height=6,
+                           bgcolor=ft.Colors.with_opacity(
+                               0.12, ft.Colors.OUTLINE),
+                           border_radius=3),
+        ], spacing=6)
+
+    lim_kids: list = []
+    if lim["has_window"]:
+        req_used = max(0, lim["req_limit"] - lim["req_remaining"])
+        tok_used = max(0, lim["tok_limit"] - lim["tok_remaining"])
+        lim_kids.append(_bar("Requests (current window)", req_used,
+                             lim["req_limit"], lim["req_remaining"],
+                             lim["req_reset"], ft.Icons.SEND_OUTLINED))
+        if lim["tok_limit"]:
+            lim_kids.append(_bar("Tokens (current window)", tok_used,
+                                 lim["tok_limit"], lim["tok_remaining"],
+                                 lim["tok_reset"], ft.Icons.DATA_USAGE))
+        lim_kids.append(ft.Text(
+            f"From Groq's rate-limit headers on your last reply — "
+            f"approximate, plan-dependent.",
+            size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT))
+    else:
+        lim_kids.append(_empty(
+            ft.Icons.SPEED,
+            "Limits appear after your next reply — Groq reports them "
+            "per response."))
+    lim_card = card(
+        ft.Row([
+            ft.Icon(ft.Icons.SPEED, size=20, color=accent),
+            ft.Text("Usage & limits", size=TS_TITLE_SM,
+                    weight=ft.FontWeight.W_700, expand=True),
+            ft.Text(lim["model"], size=TS_BODY_SM, max_lines=1,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=8),
+        *lim_kids,
+    )
+
+    # ================================================== 5 · quick prompt
+    all_chats = app.store.list_chats()
+    target_id = app.prefs.widget_target_chat
+    target = next((c for c in all_chats if c.id == target_id), None)
+
+    feedback = ft.Text("", size=TS_BODY_SM)
+
+    prompt_field = ft.TextField(
+        label="Message to send", value="", dense=True, filled=True,
+        border_radius=R_FIELD, multiline=True, min_lines=1, max_lines=4,
+        hint_text="Runs the model without opening the chat",
+        on_submit=lambda e: asyncio.ensure_future(_send()))
+
+    def _pick_chat() -> None:
+        rows = []
+        for c in all_chats[:60]:
+            rows.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=20,
+                            color=accent),
+                    ft.Column([
+                        ft.Text(c.title or "New chat", size=TS_BODY_MD,
+                                weight=ft.FontWeight.W_600, max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Text(time.strftime("%d %b · %H:%M",
+                                              time.localtime(c.updated)),
+                                size=TS_LABEL_SM,
+                                color=ft.Colors.ON_SURFACE_VARIANT),
+                    ], spacing=2, expand=True),
+                    ft.Icon(ft.Icons.CHECK_ROUNDED, size=18, color=accent,
+                            visible=bool(c.id == target_id)),
+                ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ink=True, border_radius=R_FIELD,
+                on_click=lambda e, cid=c.id: _set_target(cid),
+                padding=ft.Padding.symmetric(vertical=6, horizontal=6),
+            ))
+        if not all_chats:
+            rows.append(_empty(ft.Icons.FORUM_OUTLINED,
+                               "No chats yet — start one first."))
+        sheet = ft.BottomSheet(
+            ft.Container(
+                padding=ft.Padding.all(16),
+                content=ft.Column([
+                    ft.Text("Send prompts to…", size=TS_TITLE_MD,
+                            weight=ft.FontWeight.W_700),
+                    ft.Container(height=6),
+                    ft.Column(rows, spacing=4, tight=True,
+                              scroll=ft.ScrollMode.AUTO, expand=True),
+                ], spacing=0, tight=True),
+                height=460,
+            ),
+            show_drag_handle=True,
+            on_dismiss=lambda e: None,
+        )
+        page.show_dialog(sheet)
+
+    def _set_target(cid: str) -> None:
+        app.prefs.widget_target_chat = cid
+        app.store.save_prefs()
+        try:
+            page.pop_dialog()
+        except Exception:  # noqa: BLE001
+            pass
+        _rend()
+
+    async def _send(_e=None) -> None:
+        text = (prompt_field.value or "").strip()
+        if not target_id or target is None:
+            toast(page, "Pick a chat first", error=True)
+            _pick_chat()
+            return
+        if not text:
+            toast(page, "Write a message first")
+            return
+        if not app.prefs.api_key:
+            await app.show_key_dialog()
+            return
+        send_btn.disabled = True
+        feedback.value = "Sending…"
+        feedback.color = ft.Colors.ON_SURFACE_VARIANT
+        try:
+            page.update()
+        except Exception:  # noqa: BLE001
+            pass
+        res = await widget_send_prompt(app, target_id, text[:MAX_INPUT_CHARS])
+        send_btn.disabled = False
+        if res == "sent":
+            prompt_field.value = ""
+            feedback.value = "Sent — the reply is in " + (target.title or
+                                                          "the chat")
+            feedback.color = ft.Colors.SECONDARY
+            haptic(page, "light")
+        elif res == "queued":
+            prompt_field.value = ""
+            feedback.value = ("Queued — that chat is busy; it fires when "
+                              "the stream ends")
+            feedback.color = ft.Colors.SECONDARY
+            haptic(page, "light")
+        elif res == "nokey":
+            feedback.value = "No API key set"
+            feedback.color = ft.Colors.ERROR
+        else:
+            feedback.value = "Couldn't send: " + res
+            feedback.color = ft.Colors.ERROR
+        try:
+            page.update()
+        except Exception:  # noqa: BLE001
+            pass
+        if res in ("sent", "queued"):
+            await asyncio.sleep(2.5)     # let the feedback land, then
+            _rend()                      # refresh the numbers
+
+    send_btn = ft.FilledButton(
+        content=ft.Text("Send"), icon=ft.Icons.SEND,
+        expand=True,
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+        on_click=lambda e: asyncio.ensure_future(_send()),
+    )
+    prompt_card = card(
+        ft.Row([
+            ft.Icon(ft.Icons.BOLT, size=20, color=accent),
+            ft.Text("Quick prompt", size=TS_TITLE_SM,
+                    weight=ft.FontWeight.W_700, expand=True),
+            _chip("widget", accent),
+        ], spacing=8),
+        ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.FORUM_OUTLINED, size=20, color=accent),
+                ft.Column([
+                    ft.Text("SEND TO", size=TS_LABEL_SM,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text((target.title or "New chat") if target
+                            else "Choose a chat…", size=TS_BODY_MD,
+                            weight=ft.FontWeight.W_600, max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS),
+                ], spacing=2, expand=True),
+                ft.Icon(ft.Icons.CHEVRON_RIGHT, size=18,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ink=True, border_radius=R_FIELD,
+            on_click=lambda e: _pick_chat(),
+            padding=ft.Padding.symmetric(vertical=4, horizontal=6),
+        ),
+        prompt_field,
+        send_btn,
+        feedback,
+    )
+
+    kids = [
+        section(ft.Icons.DASHBOARD, "Status", status_card),
+        section(ft.Icons.INBOX, "Queued messages", queue_card),
+        section(ft.Icons.SCHEDULE, "Scheduled messages", sched_card),
+        section(ft.Icons.SPEED, "Limits", lim_card),
+        section(ft.Icons.BOLT, "Quick prompt", prompt_card),
+        ft.Container(height=8),
+    ]
+    return ft.SafeArea(
+        expand=True,
+        content=ft.Column([
+            ft.AppBar(
+                leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                                      on_click=lambda e: app.back()),
+                title=ft.Text("Widgets", weight=ft.FontWeight.W_600),
+                center_title=True, bgcolor=ft.Colors.SURFACE,
+                actions=[
+                    ft.IconButton(icon=ft.Icons.REFRESH,
+                                  tooltip="Refresh widgets",
+                                  on_click=lambda e: (
+                                      _rend(), toast(page, "Refreshed"))),
+                ],
+            ),
+            ft.ListView(kids, spacing=12, expand=True,
+                        padding=ft.Padding.symmetric(vertical=16,
+                                                     horizontal=16)),
+        ], spacing=0, expand=True),
+    )
 
 
 # ---------------------------------------------------------------- app shell
