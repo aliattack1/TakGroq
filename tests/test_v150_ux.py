@@ -247,4 +247,5 @@ def test_settings_copy_explains_temperature():
     texts: list = []
     collect(page.controls[0], texts)
     joined = " ".join(texts)
-    assert "precise and repeatable" in joined
+    # v1.11.1: shortened to fit one line ("0 precise · 0.7 balanced · 2.0 creative")
+    assert "precise" in joined and "creative" in joined

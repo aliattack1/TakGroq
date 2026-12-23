@@ -10044,6 +10044,8 @@ def build_onboarding(app: "TakApp") -> ft.Control:
         content=ft.Container(
             expand=True, alignment=ft.Alignment.CENTER,
             padding=ft.Padding.all(24),
+            # scrollable: on short screens (or system font scale) the
+            # Start button + privacy line used to clip off the bottom
             content=ft.Column([
                 ft.Container(  # hero: app icon in a tonal circle
                     width=96, height=96, alignment=ft.Alignment.CENTER,
@@ -10081,7 +10083,8 @@ def build_onboarding(app: "TakApp") -> ft.Control:
                        alignment=ft.MainAxisAlignment.CENTER, spacing=12),
                 ft.Text("Your key is stored only on this phone and sent directly to api.groq.com.",
                         size=11, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8,
+               scroll=ft.ScrollMode.AUTO),
         ),
     )
 
@@ -10227,9 +10230,9 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                             active_color=accent, label="{value}",
                             on_change=lambda e: _on_temp(e))
     # UX29: say what the number MEANS — a raw 0.0–2.0 asks users to guess
-    temp_help = ft.Text("0 = precise and repeatable · 0.7 = balanced · "
-                        "2.0 = creative (more mistakes)",
-                        size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT)
+    temp_help = ft.Text("0 precise · 0.7 balanced · 2.0 creative",
+                        size=TS_LABEL_SM,
+                        color=ft.Colors.with_opacity(0.85, ft.Colors.ON_SURFACE))
 
     def _on_temp(e):
         prefs.temperature = round(float(e.control.value), 2)
@@ -10304,6 +10307,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         app.store.save_prefs()
 
     pers_switch = ft.Switch(value=prefs.personalization_enabled, active_color=accent,
+                         tooltip="Use personalization in replies",
                             on_change=lambda e: _on_pers(e))
 
     def _on_pers(e):
@@ -10355,6 +10359,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
             app.rebuild_current_view()
 
     code_ln_switch = ft.Switch(value=prefs.code_line_numbers, active_color=accent,
+                           tooltip="Show line numbers in code blocks",
                                on_change=lambda e: _on_code_ln(e))
 
     def _on_code_ln(e):
@@ -10362,6 +10367,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         app.store.save_prefs()
 
     code_wrap_switch = ft.Switch(value=prefs.code_wrap, active_color=accent,
+                             tooltip="Wrap long code lines",
                                  on_change=lambda e: _on_code_wrap(e))
 
     def _on_code_wrap(e):
@@ -10390,6 +10396,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         app.store.save_prefs()
 
     tts_enabled_switch = ft.Switch(value=prefs.tts_enabled, active_color=accent,
+                               tooltip="Read replies aloud",
                                    on_change=lambda e: _on_tts_enabled(e))
 
     def _on_tts_enabled(e):
@@ -10465,6 +10472,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
 
     # ---- AI auto-title (v1.3)
     auto_title_switch = ft.Switch(value=prefs.auto_title, active_color=accent,
+                              tooltip="Auto-name new chats",
                                   on_change=lambda e: _on_auto_title(e))
 
     def _on_auto_title(e):
@@ -10639,7 +10647,10 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                 title=ft.Text("Settings", weight=ft.FontWeight.W_600),
                 center_title=True, bgcolor=ft.Colors.SURFACE,
             ),
-            ft.ListView([
+            ft.Container(
+                padding=ft.Padding.symmetric(vertical=16, horizontal=16),
+                expand=True,
+                content=ft.Column([
                 section(ft.Icons.KEY, "API", card(ft.Row([key_status, ft.Container(expand=True), change_key]),
                                    ft.Divider(),
                                    model_row)),
@@ -10667,7 +10678,8 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                 section(ft.Icons.SPEED, "Usage & limits", usage_card),
                 section(ft.Icons.INFO_OUTLINE, "About", about_card),
                 ft.Container(height=24),
-            ], spacing=12, padding=ft.Padding.symmetric(vertical=16, horizontal=16), expand=True),
+                ], spacing=12, expand=True, scroll=ft.ScrollMode.AUTO),
+            ),
         ], spacing=0, expand=True),
     )
 
@@ -10757,9 +10769,10 @@ def build_studio_page(app: "TakApp") -> ft.Control:
                                   weight=ft.FontWeight.W_600),
                     center_title=True, bgcolor=ft.Colors.SURFACE,
                 ),
-                ft.ListView(kids, spacing=12, expand=True,
-                            padding=ft.Padding.symmetric(vertical=16,
-                                                         horizontal=16)),
+                ft.Container(padding=ft.Padding.symmetric(vertical=16, horizontal=16),
+                        expand=True,
+                        content=ft.Column(kids, spacing=12, expand=True,
+                                          scroll=ft.ScrollMode.AUTO)),
             ], spacing=0, expand=True),
         )
 
@@ -11073,9 +11086,10 @@ def build_studio_page(app: "TakApp") -> ft.Control:
                 title=ft.Text("Plugin Studio", weight=ft.FontWeight.W_600),
                 center_title=True, bgcolor=ft.Colors.SURFACE,
             ),
-            ft.ListView(kids, spacing=12, expand=True,
-                        padding=ft.Padding.symmetric(vertical=16,
-                                                     horizontal=16)),
+            ft.Container(padding=ft.Padding.symmetric(vertical=16, horizontal=16),
+                        expand=True,
+                        content=ft.Column(kids, spacing=12, expand=True,
+                                          scroll=ft.ScrollMode.AUTO)),
         ], spacing=0, expand=True),
     )
 
@@ -12281,9 +12295,17 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
         section(ft.Icons.BOLT, "Quick prompt", prompt_card),
         ft.Container(height=8),
     ]
-    list_view = ft.ListView(kids, spacing=12, expand=True,
-                            padding=ft.Padding.symmetric(vertical=16,
-                                                         horizontal=16))
+    # v1.11.1: eager Column, not ListView — the page is bounded (banner +
+    # 5 cards + quick prompt); lazy ListViews left below-fold cards
+    # unmaterialized in web canvaskit and broke scroll-to-quick-prompt.
+    # (Column has no padding param in flet 1.1 — the Container provides it.)
+    scroll_col = ft.Column(kids, spacing=12, expand=True,
+                           scroll=ft.ScrollMode.AUTO)
+    list_view = ft.Container(
+        expand=True,
+        padding=ft.Padding.symmetric(vertical=16, horizontal=16),
+        content=scroll_col,
+    )
 
     # a Quick-prompt widget tap wants the composer ready: scroll it into
     # view (the card sits at the list's end) and focus it — after the
@@ -12294,7 +12316,7 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
         async def _focus_quick() -> None:
             try:
                 await asyncio.sleep(0.05)     # mount
-                await list_view.scroll_to(offset=-1, duration=1)
+                await scroll_col.scroll_to(offset=-1, duration=1)
                 await prompt_field.focus()
             except Exception:  # noqa: BLE001
                 pass
