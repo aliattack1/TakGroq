@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
@@ -157,7 +158,7 @@ object TakWidgets {
         val mgr = AppWidgetManager.getInstance(context)
         fun push(cls: Class<*>, build: (Context, JSONObject?) -> RemoteViews,
                  layout: Int, open: String) {
-            val ids = mgr.getAppWidgetIds(java.util.ComponentName(context, cls))
+            val ids = mgr.getAppWidgetIds(ComponentName(context, cls))
             if (ids.isEmpty()) return
             val rv = build(context, st)
             rv.setOnClickPendingIntent(R.id.tak_root, tapIntent(context, open))
