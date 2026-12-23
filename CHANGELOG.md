@@ -1,5 +1,62 @@
 # TakGroq — Changelog
 
+## v1.11.0 — Real Android home-screen widgets + a round of bug fixes
+
+### Native home-screen widgets
+The widgets are now **real launcher widgets**, not an in-app page: the
+build uses a fork of flet's Android template (`android-template/`)
+carrying five AppWidgetProviders (Kotlin), their RemoteViews layouts and
+manifest receivers. The Python app writes a state snapshot
+(`<data>/widgets.json`) on every change (stream end, queue/schedule ops,
+lifecycle pause) and the widgets render it; they refresh on the 30-minute
+system tick, on app open/resume, and instantly on tap. Tapping a widget
+opens the app at the matching page via a `<data>/widget-nav.json` bridge
+(MainActivity writes it, Python consumes it on start/resume).
+
+- **Status** — All good / Needs attention + model, chats, plugins,
+  waiting, next run, limits freshness
+- **Queued messages** — count + busiest chat preview
+- **Scheduled messages** — next fire, countdown, chat
+- **Usage & limits** — requests + tokens with a progress bar
+- **Quick prompt** — tap opens the app's quick prompt with the composer
+  focused (the target chat is picked in-app; Android widgets cannot host
+  text input). If that chat is mid-reply, the message queues.
+- Note: Android removed third-party lock-screen widgets in 5.0 — these
+  are home-screen widgets (what launchers offer today).
+
+### Bug fixes
+- **Scheduled messages**: opening the date picker crashed
+  (`_datetime.timedelta` → `timedelta` alias) — the Material date and
+  time pickers now open and save correctly.
+- **TTS license error**: Groq gates TTS models behind a one-time license
+  agreement; a 403 now opens an actionable dialog ("Open Groq console")
+  instead of a cryptic toast, the dead `playai-tts` fallback (shut down
+  Dec 31 2025) is gone, and the settings note explains the real model
+  situation (Canopy Labs Orpheus).
+- **Five dead buttons**: flet 1.1's `focus()` is async — the appbar
+  search button, composer re-focus, find-in-chat and quick-prompt focus
+  did nothing; all now schedule the coroutine.
+- **AI open-url tool**: flet 1.1 has no `Page.launch_url` — the Device
+  plugin's tool always failed; it now hops onto the app loop and uses
+  the UrlLauncher.
+- **Chat app bar**: long titles ran underneath the action icons (the
+  title row wasn't width-constrained); now ellipsized, and the model
+  subtitle too.
+
+### UI/UX polish
+- Status tiles: model name gets 2/3 width (no more "llama-3…"), labels
+  brighter, "None" instead of a bare dash.
+- Native-widget banner: short scannable copy instead of a dense
+  paragraph.
+- Empty states (chats/schedules/templates): icon circle + hint text at
+  higher contrast.
+
+Verification: 149 tests (6 new bridge groups), all screens msgpack-safe,
+33/33 template-render checks, full browser E2E (schedule create via the
+fixed pickers → run now → delete, quick-prompt send, live search, widget
+state file updating in real time) plus a VLM visual review pass.
+
+## v1.10.0 — Widgets dashboard: the whole app at a glance
 ## v1.10.0 — Widgets dashboard: the whole app at a glance
 
 A new **Widgets** page (dashboard icon in the chat list app bar) with five

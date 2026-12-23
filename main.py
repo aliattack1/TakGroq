@@ -11888,7 +11888,7 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
             _tile(ft.Icons.INBOX_OUTLINED, str(st["queue_total"]), "Waiting"),
         ], spacing=8),
         ft.Row([
-            _tile(ft.Icons.SCHEDULE_SEND, st["next_schedule"] or "—",
+            _tile(ft.Icons.SCHEDULE_SEND, st["next_schedule"] or "None",
                   "Next run"),
             _tile(ft.Icons.SPEED, st["limits_synced"], "Limits"),
         ], spacing=8),

@@ -29,12 +29,16 @@ Built with [Flet](https://flet.dev) (Python + Flutter), published on
   stale messages.
 - **Message queue** — send while the AI is replying; queued messages persist
   across app restarts.
-- **Widgets dashboard** (v1.10) — one glance from the app bar: a status
-  widget (model, chats, plugins on, waiting work, next run, limits
-  freshness), a queue widget per chat, upcoming scheduled messages, live
-  rate-limit bars, and a **quick-prompt widget** that sends a message
-  straight to a chosen chat without opening it — queueing automatically
-  if that chat is mid-reply.
+- **Home-screen widgets** (v1.11) — real Android launcher widgets:
+  Status, Queued messages, Scheduled messages, Usage & limits and Quick
+  prompt. Long-press the home screen → Widgets → TakGroq. They read a
+  state snapshot the app keeps in its private storage and refresh every
+  30 minutes, whenever you open the app, and on tap; tapping opens the
+  matching page (the quick-prompt widget lands in the app with the
+  composer focused). The in-app Widgets page (app bar) previews and
+  configures them — including the quick-prompt target chat. (Android
+  removed third-party *lock-screen* widgets in 5.0; these live on the
+  home screen, which is what launchers offer.)
 - **Templates** — save any message as a reusable prompt from its ⋮ menu, then
   insert it anywhere from the Templates sheet.
 - **Backup & restore** — export all chats, folders, schedules, templates and
