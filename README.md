@@ -29,6 +29,12 @@ Built with [Flet](https://flet.dev) (Python + Flutter), published on
   stale messages.
 - **Message queue** — send while the AI is replying; queued messages persist
   across app restarts.
+- **Widgets dashboard** (v1.10) — one glance from the app bar: a status
+  widget (model, chats, plugins on, waiting work, next run, limits
+  freshness), a queue widget per chat, upcoming scheduled messages, live
+  rate-limit bars, and a **quick-prompt widget** that sends a message
+  straight to a chosen chat without opening it — queueing automatically
+  if that chat is mid-reply.
 - **Templates** — save any message as a reusable prompt from its ⋮ menu, then
   insert it anywhere from the Templates sheet.
 - **Backup & restore** — export all chats, folders, schedules, templates and

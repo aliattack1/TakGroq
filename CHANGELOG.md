@@ -1,5 +1,37 @@
 # TakGroq — Changelog
 
+## v1.10.0 — Widgets dashboard: the whole app at a glance
+
+A new **Widgets** page (dashboard icon in the chat list app bar) with five
+polished cards:
+
+- **Status** — "All good / Needs attention" banner plus tiles for the
+  model, chat count, plugins on, waiting messages, next scheduled run
+  and how fresh the rate-limit data is.
+- **Queued messages** — every chat with waiting messages: preview, count,
+  tap to open, and a confirmed "Clear all".
+- **Scheduled messages** — the next three upcoming fires with countdowns
+  and Once/Daily/Weekly chips; tap to manage.
+- **Usage & limits** — live requests/tokens progress bars for the current
+  rate-limit window (used vs. limit, reset countdown) from Groq's
+  response headers.
+- **Quick prompt** — pick a chat (persisted as the widget's setting),
+  type, send: the message runs headlessly — no need to open the chat —
+  and lands in the queue automatically if that chat is mid-reply.
+  Feedback shows whether it sent or queued.
+
+Engine behind it: `widget_queue_stats / _schedule_stats / _limits_stats /
+_status_stats` accessors, `widget_send_prompt` (send-or-queue with the
+12k-char cap enforced in the engine, busy-chats guard, open-chat repaint)
+and `widget_clear_all_queues`; `prefs.widget_target_chat` persists the
+quick-prompt target.
+
+Verification: 9 new test groups (143 total), 8/8 widget smoke checks, all
+screens msgpack-safe, and a browser E2E — with seeded queue/schedule/
+usage data every card rendered live values and a quick prompt sent
+through the mock API landed its reply in the target chat.
+
+## v1.9.0 — Plugin Studio: build your own plugins in the app
 ## v1.9.0 — Plugin Studio: build your own plugins in the app
 
 **Settings → Plugins → "Create your own plugin"** — a full visual editor:
