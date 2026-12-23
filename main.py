@@ -10861,7 +10861,7 @@ def _studio_generate_code(d: dict) -> str:
         "The framework injects Tool/ToolParam/ToolResult, _safe_eval,\n"
         "_http_json, _pnum, _rnd, json, urllib and more — no imports.\n"
         '"""\n'
-        "STUDIO_DEF = " + json.dumps(d, ensure_ascii=False, indent=4) + "\n"
+        "STUDIO_DEF = " + repr(d) + "\n"
         "\n"
         "\n"
         "def _render(tpl, env):\n"
