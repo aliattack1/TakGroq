@@ -10919,9 +10919,9 @@ def _studio_generate_code(d: dict) -> str:
     return src
 
 
-def _studio_exec(src: str, modname: str = "studio_module"):
+def _studio_exec_module(src: str, modname: str = "studio_module"):
     """Compile plugin source in an isolated module with the injected API.
-    Returns (PLUGIN or None, error string)."""
+    Returns (module or None, error string)."""
     import types as _types
     mod = _types.ModuleType(modname)
     for api in STUDIO_INJECT:
@@ -10932,8 +10932,14 @@ def _studio_exec(src: str, modname: str = "studio_module"):
         return None, type(ex).__name__ + ": " + str(ex)
     plug = getattr(mod, "PLUGIN", None)
     if isinstance(plug, Plugin) and plug.id:
-        return plug, ""
+        return mod, ""
     return None, "The file has no PLUGIN instance."
+
+
+def _studio_exec(src: str, modname: str = "studio_module"):
+    """(PLUGIN or None, error) — see _studio_exec_module."""
+    mod, err = _studio_exec_module(src, modname)
+    return (getattr(mod, "PLUGIN", None) if mod is not None else None), err
 
 
 def _studio_read_file(app, pid: str):
@@ -10943,10 +10949,10 @@ def _studio_read_file(app, pid: str):
         src = f.read_text("utf-8")
     except OSError:
         return "", None, "No plugin file for '" + pid + "'."
-    plug, err = _studio_exec(src, "tak_studio_read_" + pid)
-    if plug is None:
+    mod, err = _studio_exec_module(src, "tak_studio_read_" + pid)
+    if mod is None:
         return src, None, err
-    d = getattr(plug, "STUDIO_DEF", None)
+    d = getattr(mod, "STUDIO_DEF", None)
     return src, (d if isinstance(d, dict) and d.get("studio") else None), ""
 
 
