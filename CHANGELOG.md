@@ -1,3 +1,16 @@
+## v1.12.0 — full Persian UI (فارسی) + first-run language picker
+
+Persian release for Myket: the app now opens with a language picker
+(English / فارسی) before onboarding, and the ENTIRE interface is
+translated — researched common terms from Telegram-fa / Material-fa /
+Persian AI apps (گفت‌وگوی جدید، جست‌وجو، پیام سیستم، بازتولید، قالب،
+زمان‌بندی…). Persian mode is fully right-to-left (mirrored navigation,
+bubbles, app bar), uses the Vazirmatn font, Persian numerals (۱۲۳) and
+Jalali dates (۲ دی ۱۴۰۵). Settings → زبان switches languages live.
+Backed by a new i18n completeness check in CI: every screen is walked
+and asserted to contain zero English leftovers in fa mode (plus 7 new
+language tests, 161 total).
+
 # TakGroq — Changelog
 
 ## v1.11.1 — 30-cycle UI/UX audit + Myket first-publish prep

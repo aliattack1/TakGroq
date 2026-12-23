@@ -29,6 +29,8 @@ jobs:
         run: |
           pip install msgpack
           python tests/serialization_check.py
+      - name: i18n completeness (every screen fully Persian in fa mode)
+        run: python tests/i18n_check.py
       - name: Upload pytest log (failure)
         if: failure()
         uses: actions/upload-artifact@v4

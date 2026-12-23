@@ -19,7 +19,8 @@ the ⬜ items are yours (account/panel actions).
 | Persian store listing | ✅ `docs/myket-listing.md` — paste-ready |
 | Privacy policy (FA+EN) | ✅ `docs/PRIVACY.md` — host it as a URL (GitHub Pages works) |
 | Works offline-first, no crash on boot | ✅ E2E verified: onboarding → chat → send → streamed reply → stop button |
-| Regression suite | ✅ 154 tests + serialization + 33/33 template checks, CI green |
+| Persian UI (v1.12) | ✅ full fa translation + RTL + Vazirmatn + Jalali dates; picker at first run |
+| Regression suite | ✅ 161 tests + serialization + 33/33 template checks, CI green |
 
 ## Your steps ⬜
 
