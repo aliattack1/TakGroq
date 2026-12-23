@@ -6815,9 +6815,14 @@ class _DevOpenUrl(Tool):
         u = str(url or "").strip()
         if not (u.startswith("http://") or u.startswith("https://")):
             return ToolResult.error("Only http(s) URLs can be opened.")
+        # flet 1.1 has no Page.launch_url; hop onto the app's event loop
+        # (tools may run in executor threads) and use the UrlLauncher
         try:
-            ctx.page.launch_url(u)
-            return ToolResult.text(f"Opened {u}.")
+            loop = _MAIN_LOOP[0]
+            if loop is None or loop.is_closed():
+                return ToolResult.error("App not ready to open URLs.")
+            asyncio.run_coroutine_threadsafe(open_url(ctx.page, u), loop)
+            return ToolResult.text(f"Opening {u}.")
         except Exception as ex:  # noqa: BLE001
             return ToolResult.error(f"Could not open: {ex}")
 
@@ -7127,7 +7132,10 @@ def _current_page() -> "ft.Page":
     return _PAGE_REF[0] if _PAGE_REF[0] is not None else None
 
 
-_PAGE_REF: list = [None]   # set by TakApp.__init__ (module-level singleton)
+_PAGE_REF: list = [None]
+# main event-loop reference: sync tool code (executor threads) uses it to
+# hop back onto the loop for async helpers (open_url etc.)
+_MAIN_LOOP: list = [None]   # set by TakApp.__init__ (module-level singleton)
 
 def haptic(page: ft.Page, level: str = "light") -> None:
     """Subtle tactile confirmation on key actions (Android). One shared
@@ -7360,12 +7368,14 @@ def _empty_state(icon, title: str, hint: str, *, dark: bool,
     kids: list[ft.Control] = [
         ft.Container(
             width=96, height=96, alignment=ft.Alignment.CENTER,
-            bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE),
+            bgcolor=ft.Colors.with_opacity(0.14, ft.Colors.OUTLINE),
             border_radius=R_FULL,
-            content=ft.Icon(icon, size=44, color=ft.Colors.ON_SURFACE_VARIANT),
+            content=ft.Icon(icon, size=44,
+                            color=ft.Colors.ON_SURFACE),
         ),
         ft.Text(title, size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
-        ft.Text(hint, size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT,
+        ft.Text(hint, size=TS_BODY_MD,
+                color=ft.Colors.with_opacity(0.85, ft.Colors.ON_SURFACE),
                 text_align=ft.TextAlign.CENTER),
     ]
     if cta:
@@ -8204,7 +8214,7 @@ class ChatScreen:
         self.composer.value = prefix
         self.page.update()
         try:
-            self.composer.focus()
+            asyncio.ensure_future(self.composer.focus())
         except Exception:  # noqa: BLE001
             pass
 
@@ -8235,7 +8245,7 @@ class ChatScreen:
             self.composer.value = (cur + ("\n" if cur else "") + add).strip()
             self._sync_send_state()
             self._save_draft()
-            self.composer.focus()   # keep typing without re-tapping
+            asyncio.ensure_future(self.composer.focus())   # keep typing
             page.pop_dialog() if False else None
             try:
                 page.close_dialog()
@@ -9829,7 +9839,8 @@ def build_chats_page(app: "TakApp") -> ft.Control:
 
     def _focus_search():
         try:
-            search_field.focus()
+            # flet 1.1: focus() is async — schedule it or nothing happens
+            asyncio.ensure_future(search_field.focus())
         except Exception:  # noqa: BLE001
             pass
 
@@ -12228,13 +12239,24 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
         section(ft.Icons.BOLT, "Quick prompt", prompt_card),
         ft.Container(height=8),
     ]
-    # a Quick-prompt widget tap wants the composer ready: focus it
+    list_view = ft.ListView(kids, spacing=12, expand=True,
+                            padding=ft.Padding.symmetric(vertical=16,
+                                                         horizontal=16))
+
+    # a Quick-prompt widget tap wants the composer ready: scroll it into
+    # view (the card sits at the list's end) and focus it — after the
+    # page has actually mounted
     if getattr(app, "quick_focus", False):
         app.quick_focus = False
-        try:
-            prompt_field.focus()
-        except Exception:  # noqa: BLE001
-            pass
+
+        async def _focus_quick() -> None:
+            try:
+                await asyncio.sleep(0.05)     # mount
+                await list_view.scroll_to(offset=-1, duration=1)
+                await prompt_field.focus()
+            except Exception:  # noqa: BLE001
+                pass
+        asyncio.ensure_future(_focus_quick())
 
     return ft.SafeArea(
         expand=True,
@@ -12251,9 +12273,7 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
                                       _rend(), toast(page, "Refreshed"))),
                 ],
             ),
-            ft.ListView(kids, spacing=12, expand=True,
-                        padding=ft.Padding.symmetric(vertical=16,
-                                                     horizontal=16)),
+            list_view,
         ], spacing=0, expand=True),
     )
 
@@ -13280,7 +13300,7 @@ class TakApp:
         sheet.open = True
         _render_rows()
         try:
-            search.focus()
+            asyncio.ensure_future(search.focus())
         except Exception:  # noqa: BLE001
             pass
 
@@ -13609,12 +13629,15 @@ class TakApp:
             title=ft.Row([
                 _avatar_circle(chat.id or chat.title, chat.title or "C",
                                self.dark, size=36, font_px=14),
+                # expand=True + ellipsis: without it a long chat title ran
+                # underneath the app-bar action icons
                 ft.Column([
                     ft.Text(chat.title or "New chat", size=TS_TITLE_MD, weight=ft.FontWeight.W_600,
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                     ft.Text(cs.chat.model or cs.prefs.model, size=TS_LABEL_SM,
-                            color=ft.Colors.ON_SURFACE_VARIANT),
-                ], spacing=0, tight=True),
+                            color=ft.Colors.ON_SURFACE_VARIANT,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                ], spacing=0, tight=True, expand=True),
             ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             center_title=False,
             bgcolor=ft.Colors.SURFACE,
@@ -13652,6 +13675,7 @@ async def app_main(page: ft.Page):
         page.on_keyboard_event = _on_key
     except Exception:  # noqa: BLE001
         pass
+    _MAIN_LOOP[0] = asyncio.get_running_loop()
     app = TakApp(page)
     page._tak_app = app
     page.on_close = lambda e: None
