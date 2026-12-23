@@ -5953,7 +5953,8 @@ class _ChatSearch(Tool):
             return ToolResult.error("Couldn't read the chat list.")
         for chat in chats:
             try:
-                for msg in (chat.messages or []):
+                full = store.load_chat(chat.id) or chat
+                for msg in (full.messages or []):
                     text = str(getattr(msg, "content", "") or "")
                     if q in text.lower():
                         snippet = text.strip().replace("\n", " ")
@@ -5961,7 +5962,7 @@ class _ChatSearch(Tool):
                             pos = snippet.lower().find(q)
                             start = max(0, pos - 40)
                             snippet = "…" + snippet[start:start + 90] + "…"
-                        ts = getattr(msg, "created", 0)
+                        ts = getattr(msg, "ts", 0)
                         when = ""
                         if ts:
                             when = _dt.datetime.fromtimestamp(
