@@ -4747,51 +4747,76 @@ class FlashcardsPlugin(Plugin):
 # ------------------------------------------------------------- country plugin
 class _CountryInfo(Tool):
     name = "country_info"
-    description = ("Facts about any country: capital, population, region, "
-                   "currencies, languages, borders and flag emoji "
-                   "(restcountries.com).")
+    description = ("Facts about any country: capital, region, income "
+                   "level, coordinates and latest population (World Bank "
+                   "open data).")
     params = (ToolParam("name", "string", "Country name, e.g. Iran"),)
 
     def run(self, ctx, name="", **kw):
-        q = str(name or "").strip()
+        q = str(name or "").strip().lower()
         if not q:
             return ToolResult.error("Which country?")
-        st, j = _http_json(
-            "https://restcountries.com/v3.1/name/"
-            + urllib.parse.quote(q)
-            + "?fields=name,cca2,capital,population,region,subregion,"
-              "currencies,languages,borders,flag")
-        if st == 404 or not isinstance(j, list) or not j:
-            return ToolResult.error(f"No country found for '{name}'.")
-        c = j[0]
-        lines = [f"{c.get('name', {}).get('common', q)} "
-                 f"{c.get('flag', '')} ({c.get('cca2', '')})"]
-        if c.get("capital"):
-            lines.append("Capital: " + ", ".join(c["capital"]))
-        if c.get("population"):
-            lines.append(f"Population: {c['population']:,}")
-        if c.get("region"):
-            lines.append(f"Region: {c.get('region', '')} / "
-                         f"{c.get('subregion', '')}")
-        if c.get("currencies"):
-            cur = "; ".join(f"{k} ({v.get('name', '')}"
-                            + (f", {v.get('symbol', '')}" if v.get("symbol") else "")
-                            + ")"
-                            for k, v in c["currencies"].items())
-            lines.append("Currency: " + cur)
-        if c.get("languages"):
-            lines.append("Languages: " + ", ".join(c["languages"].values()))
-        if c.get("borders"):
-            lines.append("Borders: " + ", ".join(c["borders"]))
-        return ToolResult.text("\n".join(lines))
+        st, j = _http_json("https://api.worldbank.org/v2/country?"
+                           "format=json&per_page=320", timeout=15)
+        countries = (j[1] if isinstance(j, list) and len(j) > 1
+                     and isinstance(j[1], list) else [])
+        if st != 200 or not countries:
+            return ToolResult.error(f"Country service said HTTP {st}.")
+        is_agg = lambda c: (c.get("region") or {}).get("value") == "Aggregates"
+        hit = None
+        for c in countries:                    # exact name / ISO code
+            if (c.get("name", "").lower() == q
+                    or c.get("iso2Code", "").lower() == q
+                    or c.get("id", "").lower() == q):
+                if not is_agg(c):
+                    hit = c
+                    break
+                hit = hit or c
+        if hit is None:
+            for c in countries:                # substring match
+                if q in c.get("name", "").lower() and not is_agg(c):
+                    hit = c
+                    break
+        if hit is None:
+            return ToolResult.error(f"No country found for '{name}' — try "
+                                    "the English name or ISO code (IR, DE…).")
+        lines = [f"{hit.get('name', q)}"
+                 + (" (aggregate region)" if is_agg(hit) else
+                    f" ({hit.get('iso2Code', '')})")]
+        if hit.get("capitalCity"):
+            lines.append("Capital: " + hit["capitalCity"])
+        region = (hit.get("region") or {}).get("value", "")
+        income = (hit.get("incomeLevel") or {}).get("value", "")
+        if region:
+            extra = ""
+            if income and income != "Aggregates":
+                extra = " · " + (income if "income" in income.lower()
+                                 else f"{income} income")
+            lines.append(f"Region: {region}{extra}")
+        if hit.get("latitude") and hit.get("longitude"):
+            lines.append(f"Coordinates: {hit['latitude']}, {hit['longitude']}")
+        if not is_agg(hit):
+            st2, pj = _http_json(
+                "https://api.worldbank.org/v2/country/"
+                f"{hit.get('id')}/indicator/SP.POP.TOTL?format=json&mrnev=1",
+                timeout=12)
+            try:
+                pop = (pj[1][0].get("value") if isinstance(pj, list)
+                       and len(pj) > 1 and pj[1] else None)
+                if pop:
+                    year = pj[1][0].get("date", "")
+                    lines.append(f"Population: {int(pop):,} ({year})")
+            except (TypeError, IndexError, ValueError):
+                pass
+        return ToolResult.text("@N@".join(lines))
 
 
 class CountryPlugin(Plugin):
     id = "country"
     name = "Country facts"
     icon = ft.Icons.PUBLIC
-    description = ("Capital, population, currencies, languages and more "
-                   "for any country.")
+    description = ("Capital, region, income level, coordinates and "
+                   "population for any country (World Bank open data).")
     default_on = False
     version = "1.0.0"
 

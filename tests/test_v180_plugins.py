@@ -239,13 +239,17 @@ def test_canned_network_plugins():
     app = make_app()
 
     canned = {
-        "restcountries": (200, [{
-            "name": {"common": "Iran"}, "cca2": "IR", "flag": "🇮🇷",
-            "capital": ["Tehran"], "population": 85000000,
-            "region": "Asia", "subregion": "Southern Asia",
-            "currencies": {"IRR": {"name": "Iranian rial", "symbol": "﷼"}},
-            "languages": {"fa": "Persian"},
-            "borders": ["AFZ", "IRQ"]}]),
+        "worldbank.org/v2/country?": (200, [{}, [
+            {"id": "IRN", "iso2Code": "IR", "name": "Iran, Islamic Rep.",
+             "capitalCity": "Tehran",
+             "region": {"value": "Middle East & North Africa"},
+             "incomeLevel": {"value": "Upper middle income"},
+             "latitude": "35.7", "longitude": "51.4"},
+            {"id": "WLD", "iso2Code": "1W", "name": "World",
+             "capitalCity": "", "region": {"value": "Aggregates"},
+             "incomeLevel": {"value": "Aggregates"}}]]),
+        "indicator/SP.POP.TOTL": (200, [{}, [
+            {"date": "2025", "value": 89172767}]]),
         "openlibrary": (200, {"docs": [
             {"title": "The Little Prince",
              "author_name": ["Antoine de Saint-Exupéry"],
@@ -302,8 +306,11 @@ def test_canned_network_plugins():
     m._geocode_first = lambda place: ("32.65", "51.67", "Isfahan, Iran")
     try:
         tr = tool(app, "country", "country_info", {"name": "Iran"})
-        assert tr.ok and "Tehran" in tr.output and "85,000,000" in tr.output
-        assert "Persian" in tr.output and "Iranian rial" in tr.output
+        assert tr.ok and "Tehran" in tr.output
+        assert "89,172,767" in tr.output and "(2025)" in tr.output
+        assert "Upper middle income" in tr.output and "35.7" in tr.output
+        tr = tool(app, "country", "country_info", {"name": "Atlantis"})
+        assert not tr.ok
         tr = tool(app, "books", "book_search", {"query": "little prince"})
         assert tr.ok and "The Little Prince" in tr.output
         assert "1943" in tr.output
