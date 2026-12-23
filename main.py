@@ -7360,6 +7360,17 @@ async def myket_intent(page: ft.Page, intent_uri: str, web_url: str) -> bool:
     return await open_url(page, web_url)
 
 
+def _sheet_grabber() -> ft.Control:
+    """M3 bottom-sheet drag handle: a centered 36x4 pill. Purely visual
+    affordance (taps still close via the X or scrim), but every sheet
+    having one keeps drag-to-dismiss discoverable."""
+    return ft.Container(
+        width=36, height=4, border_radius=R_FULL,
+        bgcolor=ft.Colors.with_opacity(0.30, ft.Colors.OUTLINE),
+        alignment=ft.Alignment.CENTER,
+    )
+
+
 def _empty_state(icon, title: str, hint: str, *, dark: bool,
                  cta: str = "", on_cta=None, cta_icon=None) -> ft.Control:
     """Consistent empty-state pattern: icon in a tonal circle, title, hint,
@@ -7425,8 +7436,14 @@ def confirm_dialog(page: ft.Page, title: str, body: str, *,
 def prompt_dialog(page: ft.Page, title: str, *, label: str = "", value: str = "",
                   ok_text: str = "Save", on_ok=None) -> None:
     """One-field modal: on_ok(new_text) is called (coroutine allowed)."""
+    ok_btn = ft.FilledButton(content=ft.Text(ok_text), on_click=lambda e: _ok())
+
+    def _sync_ok():
+        ok_btn.disabled = not (tf.value or "").strip()
+
     tf = ft.TextField(label=label, value=value, border_radius=R_FIELD, filled=True,
-                      autofocus=True, on_submit=lambda e: _ok())
+                      autofocus=True, on_submit=lambda e: _ok(),
+                      on_change=lambda e: (_sync_ok(), page.update()))
 
     def _ok(_e=None):
         new = (tf.value or "").strip()
@@ -7446,10 +7463,11 @@ def prompt_dialog(page: ft.Page, title: str, *, label: str = "", value: str = ""
         content=ft.Container(content=tf, expand=True),
         actions=[
             ft.TextButton("Cancel", on_click=lambda _: page.pop_dialog()),
-            ft.FilledButton(content=ft.Text(ok_text), on_click=_ok),
+            ok_btn,
         ],
         actions_alignment=ft.MainAxisAlignment.END,
     )
+    _sync_ok()
     page.show_dialog(dlg)
 # ============================================================ message bubble
 _CODE_FENCE_RE = re.compile(r"```([\w+#.-]*)\n(.*?)```", re.S)
@@ -8296,6 +8314,7 @@ class ChatScreen:
             content=ft.Container(
                 padding=ft.Padding.symmetric(vertical=8, horizontal=8),
                 content=ft.Column([
+                    _sheet_grabber(),
                     ft.Row([
                         ft.Text("Templates", size=16, weight=ft.FontWeight.W_700),
                         ft.Container(expand=True),
@@ -8999,6 +9018,7 @@ class ChatScreen:
             content=ft.Container(
                 padding=ft.Padding.symmetric(vertical=8, horizontal=8),
                 content=ft.Column([
+                    _sheet_grabber(),
                     ft.Row([
                         ft.Icon(ft.Icons.FOLDER_OPEN, size=16,
                                 color=ft.Colors.SECONDARY),
@@ -9224,8 +9244,13 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
                         ft.TextButton(content=ft.Text("Edit", size=12),
                                       on_click=lambda e, s=sch: _edit(s)),
                     ]),
-                    ft.TextButton(content=ft.Text("Delete", size=12),
-                                  on_click=lambda e, s=sch: _delete(s)),
+                    ft.IconButton(
+                        icon=ft.Icons.DELETE_OUTLINE, icon_size=16,
+                        icon_color=ft.Colors.ERROR, tooltip="Delete",
+                        style=ft.ButtonStyle(
+                            shape=ft.CircleBorder(),
+                            bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.ERROR)),
+                        on_click=lambda e, s=sch: _delete(s)),
                 ], spacing=0),
             ], spacing=8),
         )
@@ -12119,6 +12144,7 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
             ft.Container(
                 padding=ft.Padding.all(16),
                 content=ft.Column([
+                    _sheet_grabber(),
                     ft.Text("Send prompts to…", size=TS_TITLE_MD,
                             weight=ft.FontWeight.W_700),
                     ft.Container(height=6),
@@ -12525,6 +12551,7 @@ class TakApp:
             content=ft.Container(
                 padding=ft.Padding.symmetric(vertical=8, horizontal=16),
                 content=ft.Column([
+                    _sheet_grabber(),
                     ft.Row([
                         ft.Container(expand=True),
                         ft.IconButton(icon=ft.Icons.CLOSE, icon_size=20,
@@ -12785,7 +12812,7 @@ class TakApp:
         kind_seg = ft.SegmentedButton(
             selected=[kind],
             segments=[
-                ft.Segment(value="once", label=ft.Text("One time")),
+                ft.Segment(value="once", label=ft.Text("Once")),
                 ft.Segment(value="daily", label=ft.Text("Daily")),
                 ft.Segment(value="weekly", label=ft.Text("Weekly")),
             ],
@@ -12807,7 +12834,7 @@ class TakApp:
                                  weight=ft.FontWeight.W_600 if sel else ft.FontWeight.W_400,
                                  color=ft.Colors.ON_PRIMARY if sel
                                  else ft.Colors.ON_SURFACE_VARIANT),
-                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                padding=ft.Padding.symmetric(horizontal=9, vertical=8),
                 bgcolor=accent if sel else ft.Colors.with_opacity(0.06, ft.Colors.OUTLINE),
                 border_radius=R_FULL, ink=True,
                 on_click=lambda e: _pick_weekday(i),
@@ -13288,6 +13315,7 @@ class TakApp:
             content=ft.Container(
                 padding=ft.Padding.symmetric(horizontal=8, vertical=8),
                 content=ft.Column([
+                    _sheet_grabber(),
                     ft.Row([
                         ft.Icon(ft.Icons.SMART_TOY_OUTLINED, size=20, color=accent),
                         ft.Text("Choose a model", size=TS_TITLE_MD,
