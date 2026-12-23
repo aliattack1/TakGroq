@@ -5156,6 +5156,373 @@ class GpaPlugin(Plugin):
         return [_GpaCalc(), _GradeNeeded()]
 
 
+# ========================================================= v1.8 · dev & IT
+# -------------------------------------------------------------- regex plugin
+class _RegexTest(Tool):
+    name = "regex_test"
+    description = ("Test a regular expression against text: all matches "
+                   "with positions, or a clear error for bad patterns. "
+                   "Python re syntax.")
+    params = (ToolParam("pattern", "string", "Regex, e.g. [0-9]{3}"),
+              ToolParam("text", "string", "Text to match against"))
+
+    def run(self, ctx, pattern="", text="", **kw):
+        pat = str(pattern or "")
+        if not pat:
+            return ToolResult.error("Give a pattern.")
+        try:
+            rx = re.compile(pat)
+        except re.error as ex:
+            return ToolResult.error(f"Invalid regex: {ex}")
+        t = str(text or "")
+        matches = list(rx.finditer(t))
+        if not matches:
+            return ToolResult.text("No matches.", matches=0)
+        rows = [f"{i + 1}. '{mt.group(0)}' at {mt.start()}-{mt.end()}"
+                + (f" groups={mt.groups()}" if mt.groups() else "")
+                for i, mt in enumerate(matches[:20])]
+        if len(matches) > 20:
+            rows.append(f"…and {len(matches) - 20} more")
+        return ToolResult.text("\n".join(rows), matches=len(matches))
+
+
+class _RegexReplace(Tool):
+    name = "regex_replace"
+    description = "Replace regex matches in text (Python re.sub syntax)."
+    params = (ToolParam("pattern", "string", "Regex"),
+              ToolParam("replacement", "string", "Replacement text"),
+              ToolParam("text", "string", "Text to transform"))
+
+    def run(self, ctx, pattern="", replacement="", text="", **kw):
+        try:
+            rx = re.compile(str(pattern or ""))
+        except re.error as ex:
+            return ToolResult.error(f"Invalid regex: {ex}")
+        out = rx.sub(str(replacement or ""), str(text or ""))
+        n = len(rx.findall(str(text or "")))
+        return ToolResult.text(out, replacements=n)
+
+
+class RegexPlugin(Plugin):
+    id = "regex"
+    name = "Regex tester"
+    icon = ft.Icons.FIND_REPLACE
+    description = ("Test regular expressions (matches with positions) and "
+                   "regex replace — Python syntax.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_RegexTest(), _RegexReplace()]
+
+
+# -------------------------------------------------------------- hashes plugin
+class _UuidGen(Tool):
+    name = "uuid_generate"
+    description = "Generate UUIDs (v4 random by default, or v5 named)."
+    params = (ToolParam("count", "number", "How many (1-10, default 1)",
+                        required=False),
+              ToolParam("version", "string", "4 (random) or 5 (named)",
+                        required=False),
+              ToolParam("name", "string", "Name for v5 UUIDs",
+                        required=False))
+
+    def run(self, ctx, count=1, version="4", name="", **kw):
+        try:
+            n = max(1, min(10, int(count)))
+        except (TypeError, ValueError):
+            n = 1
+        ver = str(version or "4").strip()
+        out = []
+        for _ in range(n):
+            if ver == "5":
+                if not str(name or "").strip():
+                    return ToolResult.error("v5 needs a name.")
+                out.append(str(uuid.uuid5(uuid.NAMESPACE_DNS,
+                                           str(name).strip())))
+            else:
+                out.append(str(uuid.uuid4()))
+        return ToolResult.text("\n".join(out))
+
+
+class _HashText(Tool):
+    name = "hash_text"
+    description = "Hash text: md5, sha1, sha256 (default) or sha512."
+    params = (ToolParam("text", "string", "Text to hash"),
+              ToolParam("algo", "string", "md5 | sha1 | sha256 | sha512",
+                        required=False))
+
+    def run(self, ctx, text="", algo="sha256", **kw):
+        import hashlib as _hl
+        a = str(algo or "sha256").strip().lower().replace("-", "")
+        if a not in ("md5", "sha1", "sha224", "sha256", "sha384", "sha512"):
+            return ToolResult.error("Algo must be md5, sha1, sha256 or "
+                                    "sha512.")
+        h = _hl.new(a, str(text or "").encode("utf-8"), usedforsecurity=False)
+        return ToolResult.text(f"{a}({str(text or '')[:40]}…) = {h.hexdigest()}")
+
+
+class _TokenGen(Tool):
+    name = "token_generate"
+    description = ("Random hex / url-safe token (for API keys, secrets). "
+                   "32 bytes default = 256 bits.")
+    params = (ToolParam("bytes_", "string", "Byte length 8-128 (default 32)",
+                        required=False),
+              ToolParam("urlsafe", "boolean", "URL-safe alphabet",
+                        required=False))
+
+    def run(self, ctx, bytes_="32", urlsafe=False, **kw):
+        n = _pnum(bytes_, 32.0)
+        if n is None or n < 8 or n > 128:
+            return ToolResult.error("Bytes must be 8-128.")
+        n = int(n)
+        tok = (_sec.token_urlsafe(n) if urlsafe
+               else _sec.token_hex(n))
+        return ToolResult.text(tok, bits=n * 8)
+
+
+class HashesPlugin(Plugin):
+    id = "hashes"
+    name = "UUIDs, hashes, tokens"
+    icon = ft.Icons.FINGERPRINT
+    description = ("UUID generation, text hashing (md5/sha1/sha256/sha512) "
+                   "and random secret tokens.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_UuidGen(), _HashText(), _TokenGen()]
+
+
+# ------------------------------------------------------------- subnet plugin
+class _SubnetInfo(Tool):
+    name = "subnet_info"
+    description = ("IPv4 subnet math: network, netmask, broadcast, usable "
+                   "host range and count. e.g. 192.168.1.0/24 or "
+                   "10.0.5.7/22.")
+    params = (ToolParam("cidr", "string", "e.g. 192.168.1.0/24"),)
+
+    def run(self, ctx, cidr="", **kw):
+        import ipaddress as _ipa
+        c = str(cidr or "").strip()
+        if not c:
+            return ToolResult.error("Give a CIDR like 192.168.1.0/24.")
+        if "/" not in c:
+            c += "/24"
+        try:
+            net = _ipa.ip_network(c, strict=False)
+        except ValueError as ex:
+            return ToolResult.error(f"Bad CIDR: {ex}")
+        if net.num_addresses < 2:
+            return ToolResult.text(f"{net.with_prefixlen} — single host "
+                                   f"(netmask {net.netmask})")
+        hosts = net.num_addresses - 2
+        note = (" (point-to-point)" if net.prefixlen == 31
+                else " (host route)" if net.prefixlen == 32 else "")
+        return ToolResult.text(
+            f"{net.with_prefixlen} — {net.network_address} to "
+            f"{net.broadcast_address}\n"
+            f"Netmask: {net.netmask} · wildcard: {net.hostmask}\n"
+            f"Usable hosts: {hosts}{note} · first: "
+            f"{net.network_address + 1} · last: {net.broadcast_address - 1}",
+            hosts=hosts)
+
+
+class SubnetPlugin(Plugin):
+    id = "subnet"
+    name = "Subnet calculator"
+    icon = ft.Icons.LAN_OUTLINED
+    description = "IPv4 CIDR math: ranges, masks, broadcast, host counts."
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_SubnetInfo()]
+
+
+# ------------------------------------------------------------ network plugin
+class _PublicIp(Tool):
+    name = "public_ip"
+    description = "This device's public IP address (and ASN/ISP if known)."
+
+    def run(self, ctx, **kw):
+        st, j = _http_json("https://api.ipify.org?format=json", timeout=10)
+        if st != 200 or not isinstance(j, dict):
+            return ToolResult.error("Couldn't reach the IP service.")
+        ip = str(j.get("ip") or "")
+        if not ip:
+            return ToolResult.error("No IP returned.")
+        st2, info = _http_json(f"https://ipapi.co/{ip}/json/", timeout=10)
+        extra = ""
+        if st2 == 200 and isinstance(info, dict):
+            extra = (f"\n{info.get('city', '')}, {info.get('country_name', '')}"
+                     f" · ISP {info.get('org', '')}")
+        return ToolResult.text(f"Public IP: {ip}{extra}")
+
+
+class _DnsLookup(Tool):
+    name = "dns_lookup"
+    description = "Resolve a domain's IP addresses (A/AAAA)."
+    params = (ToolParam("domain", "string", "e.g. github.com"),)
+
+    def run(self, ctx, domain="", **kw):
+        import socket as _sock
+        d = str(domain or "").strip().lower().removeprefix("http://")             .removeprefix("https://").split("/")[0]
+        if not d or "." not in d:
+            return ToolResult.error("Give a domain like github.com.")
+        try:
+            infos = _sock.getaddrinfo(d, None)
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"DNS lookup failed: {ex}")
+        addrs = sorted({x[4][0] for x in infos})
+        rows = [("IPv6 " if ":" in a else "") + a for a in addrs]
+        return ToolResult.text(f"{d} →\n" + "\n".join(rows),
+                               addresses=addrs)
+
+
+class _PortCheck(Tool):
+    name = "port_check"
+    description = ("Check if a TCP port is open on a host (connect test, "
+                   "5s timeout).")
+    params = (ToolParam("host", "string", "Hostname or IP"),
+              ToolParam("port", "string", "Port number 1-65535"))
+
+    def run(self, ctx, host="", port="", **kw):
+        import socket as _sock
+        h = str(host or "").strip()
+        p = _pnum(port)
+        if not h or p is None or not 1 <= p <= 65535:
+            return ToolResult.error("Give a host and port 1-65535.")
+        try:
+            with _sock.create_connection((h, int(p)), timeout=5):
+                return ToolResult.text(f"{h}:{int(p)} is OPEN.", open=True)
+        except _sock.timeout:
+            return ToolResult.text(f"{h}:{int(p)} timed out — likely "
+                                   "filtered.", open=False)
+        except OSError as ex:
+            return ToolResult.text(f"{h}:{int(p)} is closed/unreachable "
+                                   f"({ex}).", open=False)
+
+
+class NetworkPlugin(Plugin):
+    id = "network"
+    name = "IP & network"
+    icon = ft.Icons.WIFI
+    description = ("Public IP, DNS lookups and TCP port checks — handy "
+                   "for IT troubleshooting.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_PublicIp(), _DnsLookup(), _PortCheck()]
+
+
+# ----------------------------------------------------------------- rss plugin
+class _RssRead(Tool):
+    name = "rss_read"
+    description = ("Read any RSS/Atom feed: channel title + latest items "
+                   "(title, date, link). e.g. a blog or podcast feed URL.")
+    params = (ToolParam("url", "string", "Feed URL"),
+              ToolParam("limit", "number", "Items (default 5, max 15)",
+                        required=False))
+
+    def run(self, ctx, url="", limit=5, **kw):
+        import xml.etree.ElementTree as _ET
+        u = str(url or "").strip()
+        if not _ok_url(u):
+            return ToolResult.error("Give the feed's http(s) URL.")
+        try:
+            n = max(1, min(15, int(limit)))
+        except (TypeError, ValueError):
+            n = 5
+        st, raw = _http_bytes(u, timeout=15)
+        if st != 200:
+            return ToolResult.error(f"Feed said HTTP {st}.")
+        try:
+            root = _ET.fromstring(raw.decode("utf-8", "replace"))
+        except Exception as ex:  # noqa: BLE001
+            return ToolResult.error(f"Not valid XML: {ex}")
+        # RSS 2.0: <channel><item>; Atom: <feed><entry>
+        items = list(root.iter("item")) or list(root.iter("entry"))
+        def _txt(el, names):
+            for nm in names:
+                for ns in ("", "{http://www.w3.org/2005/Atom}"):
+                    v = el.findtext(ns + nm)
+                    if v:
+                        return v.strip()
+            return ""
+        if not items:
+            return ToolResult.error("No items found in that feed.")
+        rows = []
+        for it in items[:n]:
+            title = _txt(it, ("title",))
+            link = _txt(it, ("link", "id"))
+            when = _txt(it, ("pubDate", "published", "updated", "date"))
+            rows.append(f"{title or '(untitled)'}\n  {when[:22]} · {link}")
+        return ToolResult.text("\n\n".join(rows))
+
+
+class RssPlugin(Plugin):
+    id = "rss"
+    name = "RSS reader"
+    icon = ft.Icons.RSS_FEED
+    description = "Read any RSS/Atom feed (blogs, podcasts, news sites)."
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_RssRead()]
+
+
+# --------------------------------------------------------------- lorem plugin
+_LOREM_WORDS = ("lorem ipsum dolor sit amet consectetur adipiscing elit "
+                "sed do eiusmod tempor incididunt ut labore et dolore "
+                "magna aliqua enim ad minim veniam quis nostrud "
+                "exercitation ullamco laboris nisi aliquip ex ea commodo "
+                "consequat duis aute irure in reprehenderit voluptate "
+                "velit esse cillum eu fugiat nulla pariatur excepteur "
+                "sint occaecat cupidatat non proident sunt culpa qui "
+                "officia deserunt mollit anim id est laborum").split()
+
+
+class _LoremIpsum(Tool):
+    name = "lorem_ipsum"
+    description = ("Placeholder text for designs: N sentences or "
+                   "paragraphs of classic Lorem Ipsum.")
+    params = (ToolParam("count", "number", "Sentences (1-20, default 3)",
+                        required=False),
+              ToolParam("as_paragraph", "boolean",
+                        "Join into one paragraph (default false)",
+                        required=False))
+
+    def run(self, ctx, count=3, as_paragraph=False, **kw):
+        try:
+            n = max(1, min(20, int(count)))
+        except (TypeError, ValueError):
+            n = 3
+        sents = []
+        for i in range(n):
+            words = [_rnd.choice(_LOREM_WORDS) for _ in range(8, 18)]
+            sents.append(" ".join(words).capitalize() + ".")
+        body = " ".join(sents)
+        if not as_paragraph:
+            return ToolResult.text(body)
+        paras = [body[i:i + 400] for i in range(0, len(body), 400)]
+        return ToolResult.text("\n\n".join(paras))
+
+
+class LoremPlugin(Plugin):
+    id = "lorem"
+    name = "Lorem ipsum"
+    icon = ft.Icons.TEXT_SNIPPET
+    description = "Generate Lorem Ipsum placeholder sentences/paragraphs."
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_LoremIpsum()]
+
+
 # --------------------------------------------------------------- github plugin
 GH_API = "https://api.github.com"
 
