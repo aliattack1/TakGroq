@@ -10969,7 +10969,7 @@ def _studio_test_tool(app, d: dict, tool_name: str, args: dict):
                 if p.required and str(call.get(p.name, "")).strip() == "":
                     return ToolResult.error("Give a value for '" + p.name + "'.")
             try:
-                return t.run(ToolContext(app=app, ws_root=app.store.dir))
+                return t.run(ToolContext(app=app, ws_root=app.store.dir), **call)
             except Exception as ex:  # noqa: BLE001
                 return ToolResult.error(type(ex).__name__ + ": " + str(ex))
     return ToolResult.error("No tool named '" + tool_name + "'.")
