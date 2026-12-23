@@ -4712,6 +4712,450 @@ class FlashcardsPlugin(Plugin):
         return [_CardAdd(), _CardList(), _CardsQuiz(), _CardCheck()]
 
 
+# ==================================================== v1.8 · reference & learning
+# ------------------------------------------------------------- country plugin
+class _CountryInfo(Tool):
+    name = "country_info"
+    description = ("Facts about any country: capital, population, region, "
+                   "currencies, languages, borders and flag emoji "
+                   "(restcountries.com).")
+    params = (ToolParam("name", "string", "Country name, e.g. Iran"),)
+
+    def run(self, ctx, name="", **kw):
+        q = str(name or "").strip()
+        if not q:
+            return ToolResult.error("Which country?")
+        st, j = _http_json(
+            "https://restcountries.com/v3.1/name/"
+            + urllib.parse.quote(q)
+            + "?fields=name,cca2,capital,population,region,subregion,"
+              "currencies,languages,borders,flag")
+        if st == 404 or not isinstance(j, list) or not j:
+            return ToolResult.error(f"No country found for '{name}'.")
+        c = j[0]
+        lines = [f"{c.get('name', {}).get('common', q)} "
+                 f"{c.get('flag', '')} ({c.get('cca2', '')})"]
+        if c.get("capital"):
+            lines.append("Capital: " + ", ".join(c["capital"]))
+        if c.get("population"):
+            lines.append(f"Population: {c['population']:,}")
+        if c.get("region"):
+            lines.append(f"Region: {c.get('region', '')} / "
+                         f"{c.get('subregion', '')}")
+        if c.get("currencies"):
+            cur = "; ".join(f"{k} ({v.get('name', '')}"
+                            + (f", {v.get('symbol', '')}" if v.get("symbol") else "")
+                            + ")"
+                            for k, v in c["currencies"].items())
+            lines.append("Currency: " + cur)
+        if c.get("languages"):
+            lines.append("Languages: " + ", ".join(c["languages"].values()))
+        if c.get("borders"):
+            lines.append("Borders: " + ", ".join(c["borders"]))
+        return ToolResult.text("\n".join(lines))
+
+
+class CountryPlugin(Plugin):
+    id = "country"
+    name = "Country facts"
+    icon = ft.Icons.PUBLIC
+    description = ("Capital, population, currencies, languages and more "
+                   "for any country.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_CountryInfo()]
+
+
+# --------------------------------------------------------------- books plugin
+class _BookSearch(Tool):
+    name = "book_search"
+    description = ("Search ~20M books (Open Library): title, authors, "
+                   "first year and a snippet.")
+    params = (ToolParam("query", "string", "Title or author"),
+              ToolParam("limit", "number", "Results (default 5, max 10)",
+                        required=False))
+
+    def run(self, ctx, query="", limit=5, **kw):
+        q = str(query or "").strip()
+        if not q:
+            return ToolResult.error("Search for what?")
+        try:
+            n = max(1, min(10, int(limit)))
+        except (TypeError, ValueError):
+            n = 5
+        st, j = _http_json("https://openlibrary.org/search.json?q="
+                           + urllib.parse.quote(q) + f"&limit={n}")
+        docs = j.get("docs", []) if isinstance(j, dict) else []
+        if st != 200 or not docs:
+            return ToolResult.text(f"No books found for '{query}'.")
+        rows = []
+        for d in docs:
+            authors = ", ".join((d.get("author_name") or ["?"])[:3])
+            year = d.get("first_publish_year") or "?"
+            snip = ""
+            fs = d.get("first_sentence")
+            if isinstance(fs, list) and fs:
+                snip = " — " + str(fs[0])[:120]
+            rows.append(f"{d.get('title', '?')} — {authors} ({year})"
+                        + snip)
+        return ToolResult.text("\n".join(rows))
+
+
+class BooksPlugin(Plugin):
+    id = "books"
+    name = "Book search"
+    icon = ft.Icons.AUTO_STORIES
+    description = "Find books by title or author (Open Library, 20M+ titles)."
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_BookSearch()]
+
+
+# ------------------------------------------------------------- recipes plugin
+class _RecipeSearch(Tool):
+    name = "recipe_search"
+    description = ("Find recipes by dish name (TheMealDB): name, cuisine, "
+                   "category and id — get instructions with recipe_get.")
+    params = (ToolParam("query", "string", "Dish, e.g. chicken curry"),)
+
+    def run(self, ctx, query="", **kw):
+        q = str(query or "").strip()
+        if not q:
+            return ToolResult.error("Which dish?")
+        st, j = _http_json("https://www.themealdb.com/api/json/v1/1/"
+                           "search.php?s=" + urllib.parse.quote(q))
+        meals = j.get("meals") if isinstance(j, dict) else None
+        if st != 200 or not meals:
+            return ToolResult.text(f"No recipes found for '{q}' — try a "
+                                   "simpler dish name.")
+        rows = [f"{m.get('strMeal')} [{m.get('idMeal')}] — "
+                f"{m.get('strArea', '')} {m.get('strCategory', '')}"
+                for m in meals[:8]]
+        return ToolResult.text("\n".join(rows))
+
+
+class _RecipeGet(Tool):
+    name = "recipe_get"
+    description = "Full recipe by id: ingredients, measures and steps."
+    params = (ToolParam("id", "string", "Meal id from recipe_search"),)
+
+    def run(self, ctx, id="", **kw):
+        mid = str(id or "").strip()
+        if not mid:
+            return ToolResult.error("Give the recipe id.")
+        st, j = _http_json("https://www.themealdb.com/api/json/v1/1/"
+                           "lookup.php?i=" + urllib.parse.quote(mid))
+        meals = j.get("meals") if isinstance(j, dict) else None
+        if st != 200 or not meals:
+            return ToolResult.error(f"No recipe with id '{id}'.")
+        meal = meals[0]
+        lines = [f"{meal.get('strMeal')} ({meal.get('strArea', '')} · "
+                 f"{meal.get('strCategory', '')})"]
+        ings = []
+        for i in range(1, 21):
+            ing = meal.get(f"strIngredient{i}")
+            if ing and str(ing).strip():
+                ms = str(meal.get(f"strMeasure{i}") or "").strip()
+                ings.append(f"{ing}: {ms}" if ms else str(ing))
+        if ings:
+            lines.append("Ingredients: " + "; ".join(ings))
+        steps = re.sub(r"\n+", "\n", str(meal.get("strInstructions")
+                          or "").strip())
+        lines.append("\n" + steps[:1500])
+        if meal.get("strYoutube"):
+            lines.append(f"Video: {meal['strYoutube']}")
+        return ToolResult.text("\n".join(lines))
+
+
+class RecipesPlugin(Plugin):
+    id = "recipes"
+    name = "Recipes"
+    icon = ft.Icons.RESTAURANT
+    description = ("Search recipes by dish and get ingredients + steps "
+                   "(TheMealDB).")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_RecipeSearch(), _RecipeGet()]
+
+
+# ------------------------------------------------------------- holidays plugin
+_ISO2 = {"iran": "IR", "usa": "US", "united states": "US", "uk": "GB",
+         "united kingdom": "GB", "germany": "DE", "france": "FR",
+         "spain": "ES", "italy": "IT", "turkey": "TR", "japan": "JP",
+         "canada": "CA", "australia": "AU", "netherlands": "NL",
+         "brazil": "BR", "china": "CN", "india": "IN", "mexico": "MX",
+         "russia": "RU", "sweden": "SE", "switzerland": "CH"}
+
+
+class _Holidays(Tool):
+    name = "holidays"
+    description = ("Public holidays for a country and year (Nager.Date): "
+                   "date + local and English names. ~110 countries.")
+    params = (ToolParam("country", "string", "Country name or ISO2 (e.g. DE)"),
+              ToolParam("year", "string", "e.g. 2027 (default this year)",
+                        required=False))
+
+    def run(self, ctx, country="", year="", **kw):
+        c = str(country or "").strip()
+        if not c:
+            return ToolResult.error("Which country?")
+        cc = _ISO2.get(c.lower())
+        if cc is None:
+            if re.fullmatch(r"[A-Za-z]{2}", c):
+                cc = c.upper()
+            else:
+                cc = c.title()[:2]   # last resort; Nager wants ISO2
+        yr = str(year or "").strip() or str(_dt.date.today().year)
+        if not re.fullmatch(r"[0-9]{4}", yr):
+            return ToolResult.error("Year should be 4 digits.")
+        st, j = _http_json(f"https://date.nager.at/api/v3/publicholidays/"
+                           f"{yr}/{cc}")
+        if st == 404 or not isinstance(j, list):
+            return ToolResult.error(f"No holiday data for '{country}' "
+                                    "(~110 countries supported — try the "
+                                    "ISO2 code like US, DE, FR).")
+        if not j:
+            return ToolResult.text(f"No public holidays found for {cc} {yr}.")
+        rows = [f"{h.get('date')} — {h.get('localName', '')} "
+                f"({h.get('name', '')})"
+                for h in sorted(j, key=lambda x: str(x.get("date")))[:30]]
+        return ToolResult.text("\n".join(rows))
+
+
+class HolidaysPlugin(Plugin):
+    id = "holidays"
+    name = "Public holidays"
+    icon = ft.Icons.CELEBRATION
+    description = ("Public holidays per country/year with local names "
+                   "(Nager.Date, ~110 countries).")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_Holidays()]
+
+
+# ------------------------------------------------------------- numbers plugin
+class _NumberFact(Tool):
+    name = "number_fact"
+    description = ("Fun fact about a number, year or date "
+                   "(numbersapi.com). kind: trivia (default), math, year, "
+                   "or date as MM-DD.")
+    params = (ToolParam("value", "string", "A number, year, or MM-DD date"),
+              ToolParam("kind", "string", "trivia | math | year | date",
+                        required=False))
+
+    def run(self, ctx, value="", kind="trivia", **kw):
+        v = str(value or "").strip()
+        if not v or len(v) > 12:
+            return ToolResult.error("Give a number, year or MM-DD date.")
+        k = str(kind or "trivia").strip().lower()
+        if k not in ("trivia", "math", "year", "date"):
+            k = "trivia"
+        if k == "date":
+            m = re.fullmatch(r"[0-9]{1,2}[-/][0-9]{1,2}", v)
+            if not m:
+                return ToolResult.error("date kind needs MM-DD.")
+            v = v.replace("/", "/")
+        elif not re.fullmatch(r"-?[0-9]+", v):
+            return ToolResult.error("Give a plain number (or MM-DD with "
+                                    "kind=date).")
+        st, j = _http_json(f"https://numbersapi.com/{v}/{k}?json",
+                           timeout=10)
+        if st != 200 or not isinstance(j, dict):
+            return ToolResult.error(f"No fact found (HTTP {st}).")
+        return ToolResult.text(str(j.get("text") or "No fact found."))
+
+
+_ROMAN_MAP = ((1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+              (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"),
+              (9, "IX"), (5, "V"), (4, "IV"), (1, "I"))
+
+
+def _to_roman(n: int) -> str:
+    out = []
+    for val, sym in _ROMAN_MAP:
+        while n >= val:
+            out.append(sym)
+            n -= val
+    return "".join(out)
+
+
+def _from_roman(r: str) -> int:
+    vals = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    total = 0
+    prev = 0
+    for ch in reversed(r):
+        v = vals.get(ch, 0)
+        total = total - v if v < prev else total + v
+        prev = max(prev, v)
+    return total
+
+
+class _RomanTool(Tool):
+    name = "roman_numeral"
+    description = ("Convert between Roman numerals and numbers, either "
+                   "direction (input digits → Roman, input letters → "
+                   "number).")
+    params = (ToolParam("value", "string", "e.g. 2026 or MMXXVI"),)
+
+    def run(self, ctx, value="", **kw):
+        v = str(value or "").strip().upper()
+        if not v:
+            return ToolResult.error("Give a number or Roman numeral.")
+        if re.fullmatch(r"[0-9]+", v):
+            n = int(v)
+            if not 1 <= n <= 3999:
+                return ToolResult.error("Roman numerals cover 1-3999.")
+            return ToolResult.text(f"{n} = {_to_roman(n)}")
+        if re.fullmatch(r"[MDCLXVI]+", v):
+            n = _from_roman(v)
+            if _to_roman(n) != v:
+                return ToolResult.error(f"'{v}' is not a valid Roman "
+                                        "numeral.")
+            return ToolResult.text(f"{v} = {n}")
+        return ToolResult.error("Use digits (2026) or Roman letters "
+                                "(MMXXVI).")
+
+
+class _BaseConvert(Tool):
+    name = "base_convert"
+    description = ("Convert numbers between bases 2-36 (binary, octal, "
+                   "hex, any). e.g. FF hex → binary.")
+    params = (ToolParam("value", "string", "The number, e.g. 255 or 0xFF"),
+              ToolParam("from_base", "string", "Base 2-36 (default 10)"),
+              ToolParam("to_base", "string", "Base 2-36 (default 16)"))
+
+    def run(self, ctx, value="", from_base="10", to_base="16", **kw):
+        v = str(value or "").strip().lower().removeprefix("0x")
+        try:
+            fb = int(str(from_base))
+            tb = int(str(to_base))
+        except (TypeError, ValueError):
+            return ToolResult.error("Bases must be numbers.")
+        if not (2 <= fb <= 36 and 2 <= tb <= 36):
+            return ToolResult.error("Bases must be 2-36.")
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+        try:
+            n = int(v, fb)
+        except ValueError:
+            return ToolResult.error(f"'{value}' isn't a valid base-{fb} "
+                                    "number.")
+        if n < 0:
+            return ToolResult.error("Only non-negative numbers.")
+        out = []
+        x = n
+        while x:
+            out.append(digits[x % tb])
+            x //= tb
+        res = "".join(reversed(out)) or "0"
+        return ToolResult.text(f"{v} (base {fb}) = {res} (base {tb})",
+                               value=res)
+
+
+class NumbersPlugin(Plugin):
+    id = "numbers"
+    name = "Numbers & numerals"
+    icon = ft.Icons.PIN
+    description = ("Number facts, Roman numeral conversion and base-2..36 "
+                   "conversion (binary/hex/octal).")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_NumberFact(), _RomanTool(), _BaseConvert()]
+
+
+# ----------------------------------------------------------------- gpa plugin
+_GRADE_PTS = {"A": 4.0, "A-": 3.7, "B+": 3.3, "B": 3.0, "B-": 2.7,
+              "C+": 2.3, "C": 2.0, "C-": 1.7, "D+": 1.3, "D": 1.0,
+              "F": 0.0}
+
+
+class _GpaCalc(Tool):
+    name = "gpa_calc"
+    description = ("Weighted GPA from courses. courses is a "
+                   "comma-separated list of 'letter:credits', e.g. "
+                   "A:3, B+:4, C:2.")
+    params = (ToolParam("courses", "string", "A:3, B+:4, C:2"),)
+
+    def run(self, ctx, courses="", **kw):
+        items = [x.strip() for x in str(courses or "").split(",") if x.strip()]
+        if not items:
+            return ToolResult.error("Give courses like A:3, B+:4, C:2.")
+        total_pts, total_cr = 0.0, 0
+        for it in items:
+            parts = it.split(":")
+            if len(parts) != 2:
+                return ToolResult.error(f"'{it}' should look like A:3.")
+            g = parts[0].strip().upper()
+            pts = _GRADE_PTS.get(g)
+            if pts is None:
+                return ToolResult.error(f"Unknown grade '{g}' — use "
+                                        "A, A-, B+, … F.")
+            try:
+                cr = int(parts[1].strip())
+            except ValueError:
+                return ToolResult.error(f"'{parts[1]}' isn't a credit "
+                                        "count.")
+            if cr <= 0:
+                return ToolResult.error("Credits must be positive.")
+            total_pts += pts * cr
+            total_cr += cr
+        gpa = total_pts / total_cr if total_cr else 0
+        return ToolResult.text(
+            f"GPA: {gpa:.2f} over {total_cr} credits "
+            f"({total_pts:.1f} grade points)", gpa=round(gpa, 2))
+
+
+class _GradeNeeded(Tool):
+    name = "grade_needed"
+    description = ("Score needed on a final (or remaining work) to hit a "
+                   "target grade: current grade %, target % and the "
+                   "final's weight %.")
+    params = (ToolParam("current", "string", "Current grade, e.g. 78"),
+              ToolParam("target", "string", "Target grade, e.g. 85"),
+              ToolParam("final_weight", "string", "Weight of final, e.g. 40"))
+
+    def run(self, ctx, current="", target="", final_weight="", **kw):
+        cur, tgt, w = _pnum(current), _pnum(target), _pnum(final_weight)
+        if None in (cur, tgt, w):
+            return ToolResult.error("Give current, target and weight as "
+                                    "numbers.")
+        if not 0 < w <= 100:
+            return ToolResult.error("Weight must be 1-100 (%).")
+        w /= 100
+        needed = (tgt - cur * (1 - w)) / w
+        if needed <= 100:
+            verdict = "achievable" if needed <= 100 else "impossible"
+            return ToolResult.text(
+                f"You need {needed:.1f}% on the final ({verdict}).",
+                needed=round(needed, 1))
+        return ToolResult.text(
+            f"Even 100% on the final only reaches "
+            f"{cur * (1 - w) + 100 * w:.1f}% — target not reachable.",
+            needed=None)
+
+
+class GpaPlugin(Plugin):
+    id = "gpa"
+    name = "Grades & GPA"
+    icon = ft.Icons.SCHOOL
+    description = ("Weighted GPA from letter grades, and the score needed "
+                   "on a final to reach a target grade.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_GpaCalc(), _GradeNeeded()]
+
+
 # --------------------------------------------------------------- github plugin
 GH_API = "https://api.github.com"
 
