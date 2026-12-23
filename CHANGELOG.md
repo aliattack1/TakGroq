@@ -2,7 +2,7 @@
 
 ## v1.11.1 — 30-cycle UI/UX audit + Myket first-publish prep
 
-First release prepared for the Myket store (com.takgroq.app): versions
+First release prepared for the Myket store (com.takgroq.takgroq): versions
 aligned everywhere (APK versionName now really is 1.11.1 — pyproject was
 still 1.3.0), Persian/English store listing, privacy policy, publish
 checklist, and a full E2E re-verification (boot → key → chat → streamed

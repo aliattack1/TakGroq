@@ -10,7 +10,7 @@ the ⬜ items are yours (account/panel actions).
 | Signed release APK | ✅ CI signs with `takgroq.keystore` + `apksigner verify` |
 | versionCode strictly increasing | ✅ CI uses `github.run_number` — every upload is higher |
 | versionName matches app version | ✅ 1.11.1 (pyproject ↔ `APP_VERSION` aligned this release) |
-| Package name | ✅ `com.takgroq.app` — Myket intents (`myket://check-update?id=…`) already point at it |
+| Package name | ✅ `com.takgroq.takgroq` — flet `{org}.{project-slug}`; Myket intents (`myket://check-update?id=…`) point at it (fixed this release) |
 | Minimal permissions | ✅ only `INTERNET` + `ACCESS_NETWORK_STATE` — nothing to justify in review |
 | No Google-services dependencies | ✅ pure Flet/Flutter + stdlib HTTPS |
 | minSdk 24 / targetSdk 34 | ✅ Myket-compatible range |

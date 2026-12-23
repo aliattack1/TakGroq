@@ -23,7 +23,7 @@ except Exception:  # noqa: BLE001
 
 APP_NAME = "TakGroq"
 APP_VERSION = "1.11.1"
-APP_PACKAGE = "com.takgroq.app"
+APP_PACKAGE = "com.takgroq.takgroq"
 
 # ------------------------------------------------------------ Groq endpoints
 GROQ_BASE = "https://api.groq.com/openai/v1"

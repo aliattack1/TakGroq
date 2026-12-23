@@ -17,7 +17,8 @@ py-modules = ["main"]
 
 # ============================================================================
 # Flet build (APK) configuration — build with:  flet build apk
-# Published on Myket: package com.takgroq.app (see main.py MYKET_* intents).
+# Published on Myket: package com.takgroq.takgroq = flet "{org}.{project-slug}"
+# (see main.py APP_PACKAGE / MYKET_* intents).
 [tool.flet]
 org = "com.takgroq"
 project = "TakGroq"

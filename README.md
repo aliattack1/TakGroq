@@ -94,7 +94,7 @@ exported, logged, or written anywhere outside the device.
 
 ## Package
 
-`com.takgroq.app` — Myket page: <https://myket.ir/app/com.takgroq.app>
+`com.takgroq.takgroq` — Myket page: <https://myket.ir/app/com.takgroq.takgroq>
 
 ## License
 

@@ -2,7 +2,7 @@
 
 **English**
 
-Last updated: 2026-12-23 · App: TakGroq (`com.takgroq.app`)
+Last updated: 2026-12-23 · App: TakGroq (`com.takgroq.takgroq`)
 
 TakGroq is a private AI chat app. It works with **your own Groq API key**
 and stores everything **on your device**:
