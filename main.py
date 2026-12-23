@@ -3935,6 +3935,783 @@ class ShortenPlugin(Plugin):
         return [_ShortenUrl()]
 
 
+# ==================================================== v1.8 · personal productivity
+# ------------------------------------------------------------- calendars plugin
+JALALI_MONTHS = ("Farvardin", "Ordibehesht", "Khordad", "Tir", "Mordad",
+                "Shahrivar", "Mehr", "Aban", "Azar", "Dey", "Bahman",
+                "Esfand")
+HIJRI_MONTHS = ("Muharram", "Safar", "Rabi I", "Rabi II", "Jumada I",
+                "Jumada II", "Rajab", "Shaban", "Ramadan", "Shawwal",
+                "Dhu al-Qidah", "Dhu al-Hijjah")
+
+
+def _g2j(gy: int, gm: int, gd: int):
+    """Gregorian → Jalali (33-year cycle algorithm; exact 1925-2254)."""
+    g_dm = (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (355666 + 365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100
+            + (gy2 + 399) // 400 + gd + g_dm[gm - 1])
+    jy = -1595 + 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm, jd = 1 + days // 31, 1 + days % 31
+    else:
+        jm, jd = 7 + (days - 186) // 30, 1 + (days - 186) % 30
+    return jy, jm, jd
+
+
+def _j2g(jy: int, jm: int, jd: int):
+    """Jalali → Gregorian (inverse of _g2j)."""
+    jy += 1595
+    days = (-355668 + 365 * jy + (jy // 33) * 8 + ((jy % 33) + 3) // 4
+            + jd + ((jm - 1) * 31 if jm < 7 else 186 + (jm - 7) * 30))
+    gy = 400 * (days // 146097)
+    days %= 146097
+    if days > 36524:
+        days -= 1
+        gy += 100 * (days // 36524)
+        days %= 36524
+        if days >= 365:
+            days += 1
+    gy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        gy += (days - 1) // 365
+        days = (days - 1) % 365
+    gd = days + 1
+    leap = (gy % 4 == 0 and gy % 100 != 0) or gy % 400 == 0
+    months = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    gm = 0
+    while gd > months[gm]:
+        gd -= months[gm]
+        gm += 1
+    return gy, gm + 1, gd
+
+
+def _jd_greg(y: int, m: int, d: int) -> int:
+    a = (14 - m) // 12
+    y2 = y + 4800 - a
+    m2 = m + 12 * a - 3
+    return (d + (153 * m2 + 2) // 5 + 365 * y2 + y2 // 4
+            - y2 // 100 + y2 // 400 - 32045)
+
+
+def _greg_jd(jd: int):
+    a = jd + 32044
+    b = (4 * a + 3) // 146097
+    c = a - (146097 * b) // 4
+    d = (4 * c + 3) // 1461
+    e = c - (1461 * d) // 4
+    m = (5 * e + 2) // 153
+    return (100 * b + d - 4800 + m // 10,
+            m + 3 - 12 * (m // 10),
+            e - (153 * m + 2) // 5 + 1)
+
+
+def _g2h(gy: int, gm: int, gd: int):
+    """Gregorian → Hijri, tabular (Kuwaiti) algorithm — approximate
+    (±1 day vs Umm al-Qura / local moon sighting)."""
+    jd = _jd_greg(gy, gm, gd)
+    l0 = jd - 1948440 + 10632
+    n = (l0 - 1) // 10631
+    l = l0 - 10631 * n + 354
+    j = ((10985 - l) // 5316) * ((50 * l) // 17719) \
+        + (l // 5670) * ((43 * l) // 15238)
+    l = (l - ((30 - j) // 15) * ((17719 * j) // 50)
+         - (j // 16) * ((15238 * j) // 43) + 29)
+    hm = (24 * l) // 709
+    hd = l - (709 * hm) // 24
+    hy = 30 * n + j - 30
+    return hy, hm, hd
+
+
+def _h2g(hy: int, hm: int, hd: int):
+    jd = ((11 * hy + 3) // 30 + 354 * hy + 30 * hm
+          - (hm - 1) // 2 + hd + 1948440 - 385)
+    return _greg_jd(jd)
+
+
+def _parse_ymd(text):
+    """'2026-12-22' / '1405/10/1' / '22.12.2026' → (y, m, d) or None."""
+    parts = re.split(r"[-/.]", str(text or "").strip())
+    if len(parts) != 3:
+        return None
+    try:
+        return tuple(int(x) for x in parts)
+    except ValueError:
+        return None
+
+
+class _CalConvert(Tool):
+    name = "date_convert"
+    description = ("Show a date in ALL THREE calendars: Gregorian, "
+                   "Persian (Jalali/Shamsi) and Hijri (approximate). "
+                   "The source calendar is auto-detected (year ≥ 1600 → "
+                   "Gregorian, 1000-1599 → Jalali, < 1000 → Hijri) or "
+                   "forced with from_cal.")
+    params = (ToolParam("date", "string", "e.g. 2026-12-22 or 1405-10-01"),
+              ToolParam("from_cal", "string",
+                        "gregorian | jalali | hijri | auto (default)",
+                        required=False))
+
+    def run(self, ctx, date="", from_cal="auto", **kw):
+        ymd = _parse_ymd(date)
+        if ymd is None or ymd[1] < 1 or ymd[1] > 12 or ymd[2] < 1 or ymd[2] > 31:
+            return ToolResult.error("Use a date like 2026-12-22 or "
+                                    "1405-10-01.")
+        y, m, d = ymd
+        cal = str(from_cal or "auto").strip().lower()
+        if cal not in ("auto", "gregorian", "jalali", "hijri", "shamsi"):
+            cal = "auto"
+        if cal == "auto":
+            if y >= 1600:
+                cal = "gregorian"
+            elif y >= 1000:
+                cal = "jalali"
+            else:
+                cal = "hijri"
+        if cal == "shamsi":
+            cal = "jalali"
+        try:
+            if cal == "gregorian":
+                gy, gm, gd = y, m, d
+                if y < 1800 or y > 2200:
+                    return ToolResult.error("Gregorian year out of range "
+                                            "(1800-2200).")
+                jy, jm, jd = _g2j(gy, gm, gd)
+                hy, hm, hd = _g2h(gy, gm, gd)
+            elif cal == "jalali":
+                jy, jm, jd = y, m, d
+                if jy < 1179 or jy > 1626:
+                    return ToolResult.error("Jalali year out of range "
+                                            "(1179-1626).")
+                gy, gm, gd = _j2g(jy, jm, jd)
+                hy, hm, hd = _g2h(gy, gm, gd)
+            else:
+                hy, hm, hd = y, m, d
+                if hy < 1216 or hy > 1648:
+                    return ToolResult.error("Hijri year out of range "
+                                            "(1216-1648).")
+                gy, gm, gd = _h2g(hy, hm, hd)
+                jy, jm, jd = _g2j(gy, gm, gd)
+        except (ValueError, IndexError):
+            return ToolResult.error("That date doesn't exist.")
+        wd = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+              "Saturday", "Sunday"][_dt.date(gy, gm, gd).weekday()]
+        return ToolResult.text(
+            f"Gregorian: {gy}-{gm:02d}-{gd:02d} ({wd})\n"
+            f"Jalali (Persian): {jy}-{jm:02d}-{jd:02d} "
+            f"{JALALI_MONTHS[jm - 1]}\n"
+            f"Hijri (approx.): {hy}-{hm:02d}-{hd:02d} "
+            f"{HIJRI_MONTHS[hm - 1]}")
+
+
+class _CalMonth(Tool):
+    name = "calendar_month"
+    description = ("Text calendar grid for a month — Gregorian (week "
+                   "starts Monday) or Jalali (week starts Saturday).")
+    params = (ToolParam("year", "string", "e.g. 2026 or 1405"),
+              ToolParam("month", "string", "1-12"),
+              ToolParam("calendar", "string", "gregorian | jalali",
+                        required=False))
+
+    def run(self, ctx, year="", month="", calendar="gregorian", **kw):
+        cal = str(calendar or "gregorian").strip().lower()
+        if cal == "shamsi":
+            cal = "jalali"
+        if cal not in ("gregorian", "jalali"):
+            return ToolResult.error("calendar must be gregorian or jalali.")
+        try:
+            y, mth = int(str(year)), int(str(month))
+        except (TypeError, ValueError):
+            return ToolResult.error("Year and month must be numbers.")
+        if not 1 <= mth <= 12:
+            return ToolResult.error("Month must be 1-12.")
+        if cal == "gregorian":
+            if not 1800 <= y <= 2200:
+                return ToolResult.error("Gregorian year out of range.")
+            import calendar as _cal
+            grid = _cal.monthcalendar(y, mth)
+            g_months = ("January", "February", "March", "April", "May",
+                        "June", "July", "August", "September", "October",
+                        "November", "December")
+            title = f"{g_months[mth - 1]} {y}"
+            head = "Mo Tu We Th Fr Sa Su"
+        else:
+            if not 1179 <= y <= 1626:
+                return ToolResult.error("Jalali year out of range.")
+            gy, gm, gd = _j2g(y, mth, 1)
+            days = 31 if mth <= 6 else 30
+            if mth == 12:
+                ny, nm = (y + 1, 1)
+                days = (_jd_greg(*_j2g(ny, 1, 1))
+                        - _jd_greg(y, 12, 1))
+            first_wd = _dt.date(gy, gm, gd).weekday()      # Mon=0..Sun=6
+            sat_offset = (first_wd + 2) % 7                # Sat-first grid
+            grid = []
+            week = [0] * sat_offset + list(range(1, days + 1))
+            while len(week) > 7:
+                grid.append(week[:7])
+                week = week[7:]
+            grid.append(week + [0] * (7 - len(week)))
+            grid = [w for w in grid if any(w)]
+            title = f"{JALALI_MONTHS[mth - 1]} {y}"
+            head = "Sa Su Mo Tu We Th Fr"
+        rows = [title, head]
+        for wk in grid:
+            rows.append(" ".join(f"{d:2d}" if d else "  " for d in wk))
+        return ToolResult.text("\n".join(rows))
+
+
+class _CalAge(Tool):
+    name = "age_calc"
+    description = "Exact age from a birthdate: years/months/days, days lived, next birthday."
+    params = (ToolParam("birthdate", "string", "e.g. 1998-04-15"),)
+
+    def run(self, ctx, birthdate="", **kw):
+        ymd = _parse_ymd(birthdate)
+        if ymd is None or ymd[0] < 1900:
+            return ToolResult.error("Give a birthdate like 1998-04-15.")
+        b = _dt.date(*ymd)
+        t = _dt.date.today()
+        if b > t:
+            return ToolResult.error("That birthdate is in the future.")
+        years = t.year - b.year - ((t.month, t.day) < (b.month, b.day))
+        try:
+            had_birthday = t.replace(year=t.year - years)
+        except ValueError:        # Feb 29 birthdays
+            had_birthday = t.replace(year=t.year - years, day=28)
+        days = (t - b).days
+        nxt = b.replace(year=t.year)
+        if nxt <= t:
+            nxt = b.replace(year=t.year + 1)
+        return ToolResult.text(
+            f"Age: {years} years ({days:,} days lived)\n"
+            f"Next birthday: {nxt.strftime('%A, %Y-%m-%d')} "
+            f"(in {(nxt - t).days} days)")
+
+
+class CalendarsPlugin(Plugin):
+    id = "calendars"
+    name = "Calendars (Jalali & Hijri)"
+    icon = ft.Icons.CALENDAR_MONTH
+    description = ("Date conversion Gregorian ↔ Persian (Jalali) ↔ Hijri "
+                   "(approximate), month calendars and age calculator.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_CalConvert(), _CalMonth(), _CalAge()]
+
+
+# --------------------------------------------------------------- events plugin
+class _EventAdd(Tool):
+    name = "event_add"
+    description = ("Save a future event (birthday, trip, deadline…) with "
+                   "its date; events_list shows live day countdowns.")
+    params = (ToolParam("name", "string", "What the event is"),
+              ToolParam("date", "string", "e.g. 2027-03-21"))
+
+    def run(self, ctx, name="", date="", **kw):
+        ymd = _parse_ymd(date)
+        if ymd is None:
+            return ToolResult.error("Give the date like 2027-03-21.")
+        t = str(name or "").strip()
+        if not t:
+            return ToolResult.error("The event needs a name.")
+        events = _pdata_load(ctx.app, "events", [])
+        if not isinstance(events, list):
+            events = []
+        ev = {"id": uuid.uuid4().hex[:6], "name": t[:120],
+              "y": ymd[0], "m": ymd[1], "d": ymd[2]}
+        events.append(ev)
+        if not _pdata_save(ctx.app, "events", events):
+            return ToolResult.error("Couldn't save the event.")
+        return ToolResult.text(f"Event saved: {t} on {date}", id=ev["id"])
+
+
+class _EventList(Tool):
+    name = "events_list"
+    description = "All saved events with days remaining (soonest first)."
+
+    def run(self, ctx, **kw):
+        events = _pdata_load(ctx.app, "events", [])
+        if not isinstance(events, list) or not events:
+            return ToolResult.text("No saved events yet.")
+        today = _dt.date.today()
+        rows = []
+        for ev in sorted(events, key=lambda e: (e.get("y", 0), e.get("m", 0),
+                                                e.get("d", 0))):
+            try:
+                d = _dt.date(int(ev.get("y")), int(ev.get("m")), int(ev.get("d")))
+            except (ValueError, TypeError):
+                continue
+            delta = (d - today).days
+            when = ("TODAY" if delta == 0 else
+                    f"in {delta} days" if delta > 0 else
+                    f"{-delta} days ago")
+            rows.append(f"[{ev.get('id')}] {d} — {ev.get('name')} ({when})")
+        return ToolResult.text("\n".join(rows) if rows else "No valid events.")
+
+
+class _EventRemove(Tool):
+    name = "event_remove"
+    description = "Delete a saved event by id."
+    danger = True
+    params = (ToolParam("id", "string", "Event id from events_list"),)
+
+    def run(self, ctx, id="", **kw):
+        events = _pdata_load(ctx.app, "events", [])
+        if not isinstance(events, list):
+            events = []
+        eid = str(id or "").strip().lower()
+        keep = [e for e in events if str(e.get("id", "")).lower() != eid]
+        if len(keep) == len(events):
+            return ToolResult.error(f"No event with id '{id}'.")
+        _pdata_save(ctx.app, "events", keep)
+        return ToolResult.text(f"Removed event [{eid}].")
+
+
+class EventsPlugin(Plugin):
+    id = "events"
+    name = "Events countdown"
+    icon = ft.Icons.EVENT
+    description = ("Saved events (birthdays, trips, deadlines) with live "
+                   "days-remaining countdowns, shared across chats.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_EventAdd(), _EventList(), _EventRemove()]
+
+
+# --------------------------------------------------------------- habits plugin
+class _HabitAdd(Tool):
+    name = "habit_add"
+    description = "Start tracking a daily habit (e.g. reading, workouts)."
+    params = (ToolParam("name", "string", "Habit name"),)
+
+    def run(self, ctx, name="", **kw):
+        t = str(name or "").strip()[:60]
+        if not t:
+            return ToolResult.error("The habit needs a name.")
+        habits = _pdata_load(ctx.app, "habits", {})
+        if not isinstance(habits, dict):
+            habits = {}
+        key = t.lower()
+        if key in habits:
+            return ToolResult.error(f"Already tracking '{t}'.")
+        habits[key] = {"name": t, "days": []}
+        if not _pdata_save(ctx.app, "habits", habits):
+            return ToolResult.error("Couldn't save the habit.")
+        return ToolResult.text(f"Now tracking habit: {t}")
+
+
+class _HabitCheckin(Tool):
+    name = "habit_checkin"
+    description = ("Mark a habit done for a day (default today). Repeat "
+                   "calls for other days are fine.")
+    params = (ToolParam("name", "string", "Habit name"),
+              ToolParam("date", "string", "YYYY-MM-DD (default today)",
+                        required=False))
+
+    def run(self, ctx, name="", date="", **kw):
+        habits = _pdata_load(ctx.app, "habits", {})
+        if not isinstance(habits, dict):
+            habits = {}
+        key = str(name or "").strip().lower()
+        if key not in habits:
+            return ToolResult.error(f"Not tracking '{name}'.")
+        d = str(date or "").strip()
+        if not d:
+            d = _dt.date.today().isoformat()
+        ymd = _parse_ymd(d)
+        if ymd is None:
+            return ToolResult.error("Date should look like 2026-12-22.")
+        iso = f"{ymd[0]:04d}-{ymd[1]:02d}-{ymd[2]:02d}"
+        if iso not in habits[key]["days"]:
+            habits[key]["days"].append(iso)
+            habits[key]["days"].sort()
+        if not _pdata_save(ctx.app, "habits", habits):
+            return ToolResult.error("Couldn't save the check-in.")
+        return ToolResult.text(f"✓ {habits[key]['name']} done on {iso}.")
+
+
+def _habit_streak(days: list) -> int:
+    """Consecutive-day streak ending today or yesterday."""
+    have = set(days)
+    today = _dt.date.today()
+    best = 0
+    start = today if today.isoformat() in have else today - _dt.timedelta(days=1)
+    if start.isoformat() not in have:
+        return 0
+    while start.isoformat() in have:
+        best += 1
+        start -= _dt.timedelta(days=1)
+    return best
+
+
+class _HabitLog(Tool):
+    name = "habits_log"
+    description = "All habits with total check-ins and current streaks."
+
+    def run(self, ctx, **kw):
+        habits = _pdata_load(ctx.app, "habits", {})
+        if not isinstance(habits, dict) or not habits:
+            return ToolResult.text("No habits tracked yet.")
+        rows = []
+        for h in habits.values():
+            days = h.get("days") or []
+            streak = _habit_streak(days)
+            mark = "🔥" if streak >= 3 else "·"
+            rows.append(f"{mark} {h.get('name')}: {len(days)} check-ins, "
+                        f"streak {streak} day{'s' if streak != 1 else ''}")
+        return ToolResult.text("\n".join(sorted(rows)))
+
+
+class _HabitRemove(Tool):
+    name = "habit_remove"
+    description = "Stop tracking a habit (check-in history is deleted)."
+    danger = True
+    params = (ToolParam("name", "string", "Habit name"),)
+
+    def run(self, ctx, name="", **kw):
+        habits = _pdata_load(ctx.app, "habits", {})
+        if not isinstance(habits, dict):
+            habits = {}
+        key = str(name or "").strip().lower()
+        if key not in habits:
+            return ToolResult.error(f"Not tracking '{name}'.")
+        del habits[key]
+        _pdata_save(ctx.app, "habits", habits)
+        return ToolResult.text(f"Stopped tracking '{name}'.")
+
+
+class HabitsPlugin(Plugin):
+    id = "habits"
+    name = "Habit tracker"
+    icon = ft.Icons.LOCAL_FIRE_DEPARTMENT
+    description = ("Daily habits with check-ins and streak counts — "
+                   "reading, workouts, languages, anything.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_HabitAdd(), _HabitCheckin(), _HabitLog(), _HabitRemove()]
+
+
+# ------------------------------------------------------------- expenses plugin
+class _ExpAdd(Tool):
+    name = "expense_add"
+    description = ("Log an expense (amount + category, optional note). "
+                   "expense_summary groups by month and category.")
+    params = (ToolParam("amount", "string", "How much, e.g. 12.50"),
+              ToolParam("category", "string", "e.g. food, transport, rent"),
+              ToolParam("note", "string", "Optional note", required=False),
+              ToolParam("date", "string", "YYYY-MM-DD (default today)",
+                        required=False))
+
+    def run(self, ctx, amount="", category="", note="", date="", **kw):
+        v = _pnum(amount)
+        if v is None or v <= 0:
+            return ToolResult.error("Give a positive amount.")
+        cat = str(category or "other").strip().lower()[:24] or "other"
+        d = str(date or "").strip() or _dt.date.today().isoformat()
+        ymd = _parse_ymd(d)
+        if ymd is None:
+            return ToolResult.error("Date should look like 2026-12-22.")
+        expenses = _pdata_load(ctx.app, "expenses", [])
+        if not isinstance(expenses, list):
+            expenses = []
+        expenses.append({"id": uuid.uuid4().hex[:6], "amount": round(v, 2),
+                         "cat": cat, "note": str(note or "")[:120],
+                         "date": f"{ymd[0]:04d}-{ymd[1]:02d}-{ymd[2]:02d}"})
+        if not _pdata_save(ctx.app, "expenses", expenses):
+            return ToolResult.error("Couldn't save the expense.")
+        return ToolResult.text(f"Logged {v:,.2f} for {cat} on "
+                               f"{expenses[-1]['date']}.")
+
+
+class _ExpList(Tool):
+    name = "expense_list"
+    description = "Recent expenses (newest first)."
+    params = (ToolParam("limit", "number", "How many (default 15)",
+                        required=False))
+
+    def run(self, ctx, limit=15, **kw):
+        expenses = _pdata_load(ctx.app, "expenses", [])
+        if not isinstance(expenses, list) or not expenses:
+            return ToolResult.text("No expenses logged yet.")
+        try:
+            n = max(1, min(50, int(limit)))
+        except (TypeError, ValueError):
+            n = 15
+        rows = [f"[{e.get('id')}] {e.get('date')} {e.get('amount'):,.2f} "
+                f"{e.get('cat')}{' — ' + e['note'] if e.get('note') else ''}"
+                for e in sorted(expenses, key=lambda x: str(x.get("date")),
+                                reverse=True)[:n]]
+        return ToolResult.text("\n".join(rows))
+
+
+class _ExpSummary(Tool):
+    name = "expense_summary"
+    description = ("Totals by category for a month (default this month) "
+                   "with budget progress if a budget is set.")
+    params = (ToolParam("month", "string", "YYYY-MM (default current)",
+                        required=False))
+
+    def run(self, ctx, month="", **kw):
+        expenses = _pdata_load(ctx.app, "expenses", [])
+        if not isinstance(expenses, list):
+            expenses = []
+        mm = str(month or "").strip() or _dt.date.today().strftime("%Y-%m")
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", mm):
+            return ToolResult.error("Month should look like 2026-12.")
+        rows = [e for e in expenses if str(e.get("date", "")).startswith(mm)]
+        total = sum(float(e.get("amount", 0)) for e in rows)
+        if not rows:
+            return ToolResult.text(f"No expenses in {mm}.")
+        by_cat = {}
+        for e in rows:
+            by_cat[e.get("cat", "other")] = by_cat.get(e.get("cat", "other"), 0) + float(e.get("amount", 0))
+        lines = [f"{mm}: {len(rows)} expenses, {total:,.2f} total"]
+        for cat, amt in sorted(by_cat.items(), key=lambda kv: -kv[1]):
+            pct = amt / total * 100 if total else 0
+            lines.append(f"  {cat}: {amt:,.2f} ({pct:.0f}%)")
+        budget = _pdata_load(ctx.app, "budget", {})
+        b = float(budget.get(mm) or 0) if isinstance(budget, dict) else 0
+        if b > 0:
+            lines.append(f"Budget {b:,.2f}: used {total / b * 100:.0f}%"
+                         + ("" if total <= b else " — OVER"))
+        return ToolResult.text("\n".join(lines), total=round(total, 2))
+
+
+class _BudgetSet(Tool):
+    name = "budget_set"
+    description = "Set a monthly spending budget (used in expense_summary)."
+    params = (ToolParam("month", "string", "YYYY-MM (default current)",
+                        required=False),
+              ToolParam("amount", "string", "Monthly budget"))
+
+    def run(self, ctx, month="", amount="", **kw):
+        v = _pnum(amount)
+        if v is None or v < 0:
+            return ToolResult.error("Give a budget amount.")
+        mm = str(month or "").strip() or _dt.date.today().strftime("%Y-%m")
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", mm):
+            return ToolResult.error("Month should look like 2026-12.")
+        budget = _pdata_load(ctx.app, "budget", {})
+        if not isinstance(budget, dict):
+            budget = {}
+        budget[mm] = round(v, 2)
+        if not _pdata_save(ctx.app, "budget", budget):
+            return ToolResult.error("Couldn't save the budget.")
+        return ToolResult.text(f"Budget for {mm} set to {v:,.2f}.")
+
+
+class ExpensesPlugin(Plugin):
+    id = "expenses"
+    name = "Expenses & budget"
+    icon = ft.Icons.RECEIPT_LONG
+    description = ("Log expenses, monthly totals by category, and a "
+                   "spending budget with progress.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_ExpAdd(), _ExpList(), _ExpSummary(), _BudgetSet()]
+
+
+# -------------------------------------------------------- subscriptions plugin
+class _SubAdd(Tool):
+    name = "sub_add"
+    description = ("Track a recurring subscription (Netflix, Spotify, "
+                   "domains…): name, cost, cycle, optional next-charge date.")
+    params = (ToolParam("name", "string", "Subscription name"),
+              ToolParam("cost", "string", "Price, e.g. 11.99"),
+              ToolParam("cycle", "string", "monthly | yearly | weekly",
+                        required=False),
+              ToolParam("next_charge", "string",
+                        "YYYY-MM-DD of next renewal", required=False))
+
+    def run(self, ctx, name="", cost="", cycle="monthly", next_charge="", **kw):
+        v = _pnum(cost)
+        if v is None or v <= 0:
+            return ToolResult.error("Give the cost.")
+        t = str(name or "").strip()[:60]
+        if not t:
+            return ToolResult.error("The subscription needs a name.")
+        cyc = str(cycle or "monthly").strip().lower()
+        if cyc not in ("monthly", "yearly", "weekly", "year", "month", "week"):
+            cyc = "monthly"
+        cyc = {"year": "yearly", "month": "monthly", "week": "weekly"}.get(cyc, cyc)
+        subs = _pdata_load(ctx.app, "subs", [])
+        if not isinstance(subs, list):
+            subs = []
+        ymd = _parse_ymd(next_charge) if next_charge else None
+        subs.append({"id": uuid.uuid4().hex[:6], "name": t,
+                     "cost": round(v, 2), "cycle": cyc,
+                     "next": (f"{ymd[0]:04d}-{ymd[1]:02d}-{ymd[2]:02d}"
+                              if ymd else "")})
+        if not _pdata_save(ctx.app, "subs", subs):
+            return ToolResult.error("Couldn't save the subscription.")
+        return ToolResult.text(f"Tracking {t} ({v:,.2f} {cyc}).")
+
+
+class _SubList(Tool):
+    name = "subs_list"
+    description = "All subscriptions with monthly-equivalent total cost."
+
+    def run(self, ctx, **kw):
+        subs = _pdata_load(ctx.app, "subs", [])
+        if not isinstance(subs, list) or not subs:
+            return ToolResult.text("No subscriptions tracked.")
+        monthly = 0.0
+        rows = []
+        for su in sorted(subs, key=lambda x: str(x.get("name", ""))):
+            cost, cyc = float(su.get("cost", 0)), su.get("cycle", "monthly")
+            eq = (cost if cyc == "monthly" else
+                  cost / 12 if cyc == "yearly" else cost * 4.33)
+            monthly += eq
+            nxt = f" · renews {su.get('next')}" if su.get("next") else ""
+            rows.append(f"[{su.get('id')}] {su.get('name')}: "
+                        f"{cost:,.2f} {cyc} ({eq:,.2f}/mo){nxt}")
+        rows.append(f"Total: {monthly:,.2f} per month "
+                    f"({monthly * 12:,.2f} per year)")
+        return ToolResult.text("\n".join(rows), monthly=round(monthly, 2))
+
+
+class _SubRemove(Tool):
+    name = "sub_remove"
+    description = "Stop tracking a subscription by id."
+    danger = True
+    params = (ToolParam("id", "string", "Sub id from subs_list"),)
+
+    def run(self, ctx, id="", **kw):
+        subs = _pdata_load(ctx.app, "subs", [])
+        if not isinstance(subs, list):
+            subs = []
+        sid = str(id or "").strip().lower()
+        keep = [x for x in subs if str(x.get("id", "")).lower() != sid]
+        if len(keep) == len(subs):
+            return ToolResult.error(f"No subscription with id '{id}'.")
+        _pdata_save(ctx.app, "subs", keep)
+        return ToolResult.text(f"Removed subscription [{sid}].")
+
+
+class SubscriptionsPlugin(Plugin):
+    id = "subs"
+    name = "Subscriptions"
+    icon = ft.Icons.SUBSCRIPTIONS
+    description = ("Recurring subscription tracker with monthly-equivalent "
+                   "cost and renewal dates.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_SubAdd(), _SubList(), _SubRemove()]
+
+
+# ------------------------------------------------------------ flashcards plugin
+class _CardAdd(Tool):
+    name = "card_add"
+    description = ("Add a flashcard (front/back) to the default deck. "
+                   "Vocabulary, facts, formulas — anything.")
+    params = (ToolParam("front", "string", "Question / prompt side"),
+              ToolParam("back", "string", "Answer side"))
+
+    def run(self, ctx, front="", back="", **kw):
+        f, b = str(front or "").strip(), str(back or "").strip()
+        if not f or not b:
+            return ToolResult.error("Give both front and back.")
+        cards = _pdata_load(ctx.app, "flashcards", [])
+        if not isinstance(cards, list):
+            cards = []
+        cards.append({"id": uuid.uuid4().hex[:6], "front": f[:300],
+                      "back": b[:300]})
+        if not _pdata_save(ctx.app, "flashcards", cards):
+            return ToolResult.error("Couldn't save the card.")
+        return ToolResult.text(f"Card saved ({len(cards)} total): {f[:60]}",)
+
+
+class _CardList(Tool):
+    name = "cards_list"
+    description = "List all flashcards (front → back)."
+
+    def run(self, ctx, **kw):
+        cards = _pdata_load(ctx.app, "flashcards", [])
+        if not isinstance(cards, list) or not cards:
+            return ToolResult.text("No flashcards saved yet.")
+        return ToolResult.text("\n".join(
+            f"[{c.get('id')}] {c.get('front')} → {c.get('back')}"
+            for c in cards[-40:]))
+
+
+class _CardsQuiz(Tool):
+    name = "cards_quiz"
+    description = ("Start a quiz: returns N random questions WITHOUT their "
+                   "answers. Ask them one by one; grade each reply with "
+                   "card_check.")
+    params = (ToolParam("n", "number", "Questions (default 5, max 10)",
+                        required=False))
+
+    def run(self, ctx, n=5, **kw):
+        cards = _pdata_load(ctx.app, "flashcards", [])
+        if not isinstance(cards, list) or len(cards) < 2:
+            return ToolResult.error("Save at least 2 flashcards first "
+                                    "(card_add).")
+        try:
+            k = max(1, min(10, int(n)))
+        except (TypeError, ValueError):
+            k = 5
+        pick = _rnd.sample(cards, min(k, len(cards)))
+        rows = [f"Q{i + 1} [id {c.get('id')}]: {c.get('front')}"
+                for i, c in enumerate(pick)]
+        return ToolResult.text(
+            "\n".join(rows)
+            + "\nAsk these one at a time; check answers with card_check "
+              "— don't reveal them yourself.")
+
+
+class _CardCheck(Tool):
+    name = "card_check"
+    description = ("Grade a quiz answer: pass the card id and the user's "
+                   "answer; the tool compares against the stored answer.")
+    params = (ToolParam("id", "string", "Card id from cards_quiz"),
+              ToolParam("user_answer", "string", "What the user replied"))
+
+    def run(self, ctx, id="", user_answer="", **kw):
+        cards = _pdata_load(ctx.app, "flashcards", [])
+        if not isinstance(cards, list):
+            cards = []
+        cid = str(id or "").strip().lower()
+        card = next((c for c in cards
+                     if str(c.get("id", "")).lower() == cid), None)
+        if card is None:
+            return ToolResult.error(f"No card with id '{id}'.")
+        want = str(card.get("back") or "").strip().lower()
+        got = str(user_answer or "").strip().lower()
+        exact = want == got or re.sub(r"[^a-z0-9]", "", want) == re.sub(r"[^a-z0-9]", "", got)
+        verdict = ("✓ Correct!" if exact else
+                   f"✗ Not quite — the answer is: {card.get('back')}")
+        return ToolResult.text(verdict, correct=exact)
+
+
+class FlashcardsPlugin(Plugin):
+    id = "flashcards"
+    name = "Flashcards"
+    icon = ft.Icons.STYLE
+    description = ("Save flashcards and quiz yourself — questions come "
+                   "back without answers, replies are graded against the "
+                   "stored answer.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_CardAdd(), _CardList(), _CardsQuiz(), _CardCheck()]
+
+
 # --------------------------------------------------------------- github plugin
 GH_API = "https://api.github.com"
 
