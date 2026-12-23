@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -375,6 +375,7 @@ class Prefs:
     plugin_secrets: dict = field(default_factory=dict)
     overdue_expire_hours: float = 24.0        # once-schedules older than this expire
     drafts: dict[str, str] = field(default_factory=dict)   # chat_id → unsent composer text
+    widget_target_chat: str = ""              # v1.10: quick-prompt widget target
 
     @classmethod
     def from_dict(cls, d: dict) -> "Prefs":
@@ -420,6 +421,8 @@ class Prefs:
         if isinstance(d.get("drafts"), dict):
             p.drafts = {str(k): str(v)[:MAX_INPUT_CHARS]
                         for k, v in d["drafts"].items()}
+        # v1.10: quick-prompt widget target chat (tolerant of old files)
+        p.widget_target_chat = str(d.get("widget_target_chat") or "")[:64]
         if isinstance(d.get("plugins_enabled"), dict):
             p.plugins_enabled = {str(k): bool(v)
                                   for k, v in d["plugins_enabled"].items()}
@@ -9757,6 +9760,8 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         title=ft.Text(APP_NAME, weight=ft.FontWeight.W_700, size=TS_TITLE_LG),
         bgcolor=ft.Colors.SURFACE,
         actions=[
+            ft.IconButton(icon=ft.Icons.DASHBOARD, tooltip="Widgets",
+                          on_click=lambda e: app.open_widgets()),
             ft.IconButton(icon=ft.Icons.SEARCH, tooltip="Search chats",
                           on_click=lambda e: _focus_search()),
             ft.IconButton(icon=ft.Icons.SCHEDULE_SEND, tooltip="Scheduled messages",
@@ -11436,6 +11441,178 @@ def _studio_test_tool(app, d: dict, tool_name: str, args: dict):
     return ToolResult.error("No tool named '" + tool_name + "'.")
 
 
+# ================================================= v1.10 · widget engine
+# The Widgets dashboard (app.view="widgets") shows glanceable cards:
+# queued messages, scheduled messages, rate limits, a quick prompt that
+# sends straight to a chosen chat (queueing when that chat is busy), and
+# an overall status tile row. Everything here is plain data + async
+# actions, so tests drive it without any UI.
+
+
+def widget_queue_stats(app) -> list:
+    """Per-chat waiting messages: [{chat_id, title, count, preview}],
+    busiest first. Queued messages are Msg(queued=True) persisted in the
+    chat — they fire when the current stream ends or the chat is opened."""
+    out = []
+    for c in app.store.list_chats():
+        try:
+            chat = app.store.load_chat(c.id)
+        except (OSError, ValueError, TypeError):
+            chat = None
+        if chat is None:
+            continue
+        qm = [m for m in chat.messages if m.role == "user" and m.queued]
+        if not qm:
+            continue
+        out.append({"chat_id": chat.id, "title": chat.title or "New chat",
+                    "count": len(qm), "preview": qm[0].content})
+    out.sort(key=lambda r: (-r["count"], r["title"].lower()))
+    return out
+
+
+def widget_schedule_stats(app, limit: int = 3) -> list:
+    """Upcoming schedules: [{schedule, title, when}], soonest first.
+    `when` is the human label from fmt_next_run."""
+    rows = []
+    titles = {c.id: (c.title or "New chat") for c in app.store.list_chats()}
+    for sch in app.store.load_schedules():
+        if not sch.enabled or sch.done or sch.expired or not sch.message:
+            continue
+        nr = sch.next_run()
+        if not nr:
+            continue
+        rows.append((nr, sch, titles.get(sch.chat_id, "(deleted chat)")))
+    rows.sort(key=lambda r: r[0])
+    return [{"schedule": sch, "title": title, "when": fmt_next_run(nr),
+             "next_run": nr}
+            for nr, sch, title in rows[:limit]]
+
+
+def widget_limits_stats(app) -> dict:
+    """Live rate-limit snapshot for the current model (from the last
+    response's headers). has_window=False until the first reply."""
+    u = app.store.usage.get(app.prefs.model)
+    return {"model": u.model or app.prefs.model,
+            "req_used": u.requests_used, "req_limit": u.limit_requests,
+            "req_remaining": u.remaining_requests,
+            "req_reset": u.reset_requests,
+            "tok_used": u.tokens_used, "tok_limit": u.limit_tokens,
+            "tok_remaining": u.remaining_tokens,
+            "tok_reset": u.reset_tokens,
+            "updated": u.updated,
+            "has_window": bool(u.limit_requests or u.limit_tokens)}
+
+
+def widget_status_stats(app) -> dict:
+    """One glance at everything: key, model, busy state, waiting work."""
+    queue_rows = widget_queue_stats(app)
+    next_in = ""
+    nr = 0.0
+    for sch in app.store.load_schedules():
+        if sch.enabled and not sch.done and not sch.expired:
+            t = sch.next_run()
+            if t and (not nr or t < nr):
+                nr = t
+    if nr:
+        next_in = fmt_next_run(nr)
+    u = app.store.usage.get(app.prefs.model)
+    cs = app.chat_screen
+    try:
+        plugins_on = len(app.plugins.ready())
+    except Exception:  # noqa: BLE001
+        plugins_on = 0
+    return {"key_ok": bool(app.prefs.api_key),
+            "model": app.prefs.model,
+            "chats": len(app.store.list_chats()),
+            "plugins_on": plugins_on,
+            "queue_total": sum(r["count"] for r in queue_rows),
+            "next_schedule": next_in,
+            "streaming": bool(cs is not None and cs.streaming),
+            "limits_synced": fmt_next_run(u.updated) if u.updated else "never",
+            "attention": (not app.prefs.api_key)}
+
+
+def widget_clear_all_queues(app) -> int:
+    """Drop every waiting message in every chat. Returns how many."""
+    n = 0
+    for c in app.store.list_chats():
+        try:
+            chat = app.store.load_chat(c.id)
+        except (OSError, ValueError, TypeError):
+            continue
+        had = [m for m in chat.messages if m.role == "user" and m.queued]
+        if not had:
+            continue
+        chat.messages = [m for m in chat.messages
+                         if not (m.role == "user" and m.queued)]
+        app.store.save_chat(chat)
+        n += len(had)
+    cs = app.chat_screen
+    if cs is not None:
+        try:
+            cs.rebuild()
+            app.page.update()
+        except Exception:  # noqa: BLE001
+            pass
+    return n
+
+
+async def widget_send_prompt(app, chat_id: str, text: str) -> str:
+    """Quick-prompt widget action: send `text` to `chat_id` right now.
+
+    Returns "sent" (headless stream ran), "queued" (that chat is busy —
+    the message persists and fires when the stream ends / chat opens),
+    or "nochat" / "nokey" / "empty" / "error:<msg>".
+    """
+    text = (text or "").strip()
+    if not text:
+        return "empty"
+    if not chat_id:
+        return "nochat"
+    store = app.store
+    chat = store.load_chat(chat_id)
+    if chat is None:
+        return "nochat"
+    if not app.prefs.api_key:
+        return "nokey"
+    cs = app.chat_screen
+    ui_busy = cs is not None and cs.chat.id == chat.id and cs.streaming
+    headless_busy = chat.id in app.scheduler.busy_chats
+    if ui_busy or headless_busy:
+        q_msg = Msg(role="user", content=text, queued=True)
+        chat.messages.append(q_msg)
+        if not chat.title:
+            chat.title = text[:48]
+        store.save_chat(chat)
+        if ui_busy and cs is not None and cs.chat is chat:
+            try:
+                cs.rebuild()
+                cs._scroll_bottom()
+                app.page.update()
+            except Exception:  # noqa: BLE001
+                pass
+        return "queued"
+    # headless send — same path the scheduler uses
+    app.scheduler.busy_chats.add(chat.id)
+    try:
+        def _on_delta(ai_msg: Msg) -> None:
+            cs2 = app.chat_screen
+            if (cs2 is not None and cs2.chat.id == chat.id
+                    and not cs2.streaming):
+                try:
+                    cs2._paint_streaming(ai_msg)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        await run_scheduled_reply(store, app.prefs, chat, text,
+                                  on_delta=_on_delta)
+        return "sent"
+    except Exception as ex:  # noqa: BLE001
+        return "error:" + str(ex)
+    finally:
+        app.scheduler.busy_chats.discard(chat.id)
+
+
 # ---------------------------------------------------------------- app shell
 class TakApp:
     def __init__(self, page: ft.Page):
@@ -11495,7 +11672,7 @@ class TakApp:
     def _on_resize(self, e) -> None:
         """Viewport crossed the wide-column threshold → relayout."""
         if self.view in ("chats", "chat", "settings", "schedules",
-                        "search", "studio"):
+                        "search", "studio", "widgets"):
             try:
                 self._render()
             except Exception:  # noqa: BLE001
@@ -11808,6 +11985,11 @@ class TakApp:
         self.view = "schedules"
         self._render()
 
+    def open_widgets(self) -> None:
+        """v1.10: the widgets dashboard."""
+        self.view = "widgets"
+        self._render()
+
     # ------------------------------------------------------------ schedule dialog
     async def show_schedule_dialog(self, chat: Optional[Chat] = None,
                                    preset_text: str = "",
@@ -12112,7 +12294,10 @@ class TakApp:
             pass
 
     def back(self) -> None:
-        if self.view == "studio":
+        if self.view == "widgets":
+            self.view = "chats"
+            self._render()
+        elif self.view == "studio":
             self.view = "settings"
             self._render()
         elif self.view == "settings":
@@ -12531,6 +12716,8 @@ class TakApp:
             self.page.add(self._wrap_wide(build_settings_page(self)))
         elif self.view == "schedules":
             self.page.add(self._wrap_wide(build_schedules_page(self)))
+        elif self.view == "widgets":
+            self.page.add(self._wrap_wide(build_widgets_page(self)))
         elif self.view == "studio" and self.studio_def is not None:
             self.page.add(self._wrap_wide(build_studio_page(self)))
         elif self.view == "search":
