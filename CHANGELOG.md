@@ -1,5 +1,55 @@
 # TakGroq — Changelog
 
+## v1.11.1 — 30-cycle UI/UX audit
+
+A screen-by-screen review loop (30 cycles: every page, dialog, sheet and
+state reviewed visually with an AI vision model, verified against the
+accessibility tree, fixed, re-verified). The headline find explains the
+"some buttons don't work" reports:
+
+### Critical
+- **Send/Stop buttons were off-screen.** The chat composer had no
+  `expand`, so it filled the full row width and pushed the buttons past
+  the viewport edge — the send button was invisible and the stop button
+  (built as `stop_btn if streaming else send_btn`, chosen once at build
+  time) could never appear mid-reply. The composer now expands; both
+  buttons live in the row and swap via `.visible` with an immediate
+  update flush. Verified live: the red stop button is visible during
+  streaming, the queue hint ("Queue a message — sent when this reply
+  ends") shows, and the "Thinking…" affordance was confirmed working.
+
+### Layout
+- Bounded pages (settings, schedules, widgets, studio) render eagerly
+  (scrollable Column) instead of lazy ListViews — below-fold sections no
+  longer fail to materialize, and settings now scrolls reliably.
+- Onboarding is scrollable (Start button + privacy line clipped on
+  short screens/large font scales before).
+
+### Affordances & a11y
+- Every bottom sheet has an M3 grabber handle.
+- Every IconButton carries a tooltip (13 were nameless — screen readers
+  announced unnamed buttons).
+- Prompt dialogs (Find, Rename, New folder…) dim their OK action until
+  the field has text.
+- Multi-select: selected tiles now use the orange accent + a check on
+  the avatar (was a thin teal border that read as a focus ring).
+- Message-bubble popup menus sit on an elevated surface.
+- Search page: "Clear search" uses a close icon (was a plus), the
+  header shows the full query with ellipsis.
+
+### Copy & polish
+- Queue banner single line ("2 queued — sent when this reply ends").
+- Chat tiles' meta pills compacted; temperature help shortened to one
+  line; "One time" segment → "Once"; weekday chips fit one row.
+- Empty states' icon circles and hints at higher contrast.
+
+### Verified
+154 tests (new: dialog OK-gating, confirm actions, composer-row
+regression guards, timedelta alias guard), all screens msgpack-safe,
+33/33 template render checks, and a final visual sweep — chats, chat,
+widgets all pass.
+
+## v1.11.0 — Real Android home-screen widgets + a round of bug fixes
 ## v1.11.0 — Real Android home-screen widgets + a round of bug fixes
 
 ### Native home-screen widgets
