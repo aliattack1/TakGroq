@@ -10867,7 +10867,7 @@ def _studio_generate_code(d: dict) -> str:
         "def _render(tpl, env):\n"
         '    """Replace {{name}} placeholders with values."""\n'
         "    for k, v in env.items():\n"
-        '        tpl = tpl.replace("{{" + k + "}}", str(v))\n'
+        '        tpl = tpl.replace("{{" + k + "}}", _fmt(v))\n'
         "    return tpl\n"
         "\n"
         "\n"
