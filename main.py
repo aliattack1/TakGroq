@@ -11578,7 +11578,7 @@ async def widget_send_prompt(app, chat_id: str, text: str) -> str:
     the message persists and fires when the stream ends / chat opens),
     or "nochat" / "nokey" / "empty" / "error:<msg>".
     """
-    text = (text or "").strip()
+    text = (text or "").strip()[:MAX_INPUT_CHARS]   # hard per-message cap
     if not text:
         return "empty"
     if not chat_id:
@@ -11988,7 +11988,7 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
             page.update()
         except Exception:  # noqa: BLE001
             pass
-        res = await widget_send_prompt(app, target_id, text[:MAX_INPUT_CHARS])
+        res = await widget_send_prompt(app, target_id, text)
         send_btn.disabled = False
         if res == "sent":
             prompt_field.value = ""

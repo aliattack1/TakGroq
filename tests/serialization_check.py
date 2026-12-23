@@ -131,6 +131,19 @@ async def main() -> int:
 
     screens["settings"] = m.build_settings_page(app)
 
+    # v1.10: widgets dashboard (empty + populated)
+    app.open_widgets()
+    screens["widgets_empty"] = m.build_widgets_page(app)
+    wchat = m.Chat(id="wser", title="Widget chat", created=1.0, updated=2.0)
+    wchat.messages = [m.Msg(role="user", content="hi"),
+                      m.Msg(role="user", content="waiting", queued=True)]
+    app.store.save_chat(wchat)
+    app.store.upsert_schedule(m.Schedule(
+        id="wsch", chat_id="wser", message="daily hello", kind="daily",
+        at=1_800_000_000))
+    screens["widgets_full"] = m.build_widgets_page(app)
+    app.view = "chats"
+
     # v1.9: plugin studio page (form + code modes)
     app.plugins.load_external()
     app.open_studio()
