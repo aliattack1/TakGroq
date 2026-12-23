@@ -24,6 +24,13 @@ project = "TakGroq"
 package_name = "app"
 output_dir = "build"
 
+# v1.11: fork of flet-build-template (v1.1.4) with TakGroq's native
+# Android home-screen widgets baked in: 5 AppWidgetProviders, layouts,
+# provider-info XMLs, manifest receivers and the tap-to-open bridge.
+# The Python app feeds them <data>/widgets.json (see widget_state_json).
+[tool.flet.template]
+url = "android-template"
+
 [tool.flet.android]
 build_mode = "apk"
 # min_sdk_version = 24: Flutter 3.47+ ReleaseMinSdkCheck on GitHub Actions

@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -78,8 +78,9 @@ MYKET_WEB_DEVELOPER = f"https://myket.ir/developer/{APP_PACKAGE.split('.')[0]}"
 # back to playai-tts only if the org still allowlists it.
 TTS_MODELS: list[tuple[str, str]] = [
     ("canopylabs/orpheus-v1-english", "Orpheus — English"),
-    ("playai-tts", "PlayAI (legacy)"),
 ]
+# v1.11: playai-tts (the old fallback) was shut down by Groq on Dec 31,
+# 2025 — only Canopy Labs' Orpheus models remain on /audio/speech.
 TTS_VOICES = ["tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe"]
 DEFAULT_TTS_MODEL = TTS_MODELS[0][0]
 DEFAULT_TTS_VOICE = "tara"
@@ -836,6 +837,7 @@ class Scheduler:
                     pass
         finally:
             self.busy_chats.discard(chat.id)
+            write_widget_state(app)           # v1.11: widget snapshot
         # advance the schedule AFTER the attempt (success or error — the
         # error bubble lands in the chat so nothing fails silently)
         if outcome == "ok":
@@ -1315,7 +1317,7 @@ class GroqError(Exception):
                  retry_after: Optional[float] = None) -> None:
         super().__init__(message)
         self.message = message
-        self.kind = kind            # error | auth | rate | network | aborted
+        self.kind = kind       # error|auth|rate|network|aborted|license
         self.retry_after = retry_after   # seconds until the limit resets (429)
 
 
@@ -1347,6 +1349,15 @@ def _friendly_error(status: int, body: str,
     if status == 401:
         return GroqError("Invalid API key. Check it in Settings — console.groq.com/keys.", "auth")
     if status == 403:
+        low = msg.lower()
+        # TTS models are gated behind a license agreement the ORG must
+        # accept once on console.groq.com (PlayAI/Canopy commercial
+        # license) — point the user there instead of a raw 403.
+        if "license" in low or "agree" in low or "terms" in low:
+            return GroqError(
+                "Groq needs you to accept the TTS model license once: open "
+                "console.groq.com → Playground → pick the TTS model → agree. "
+                "Then tap the speaker again.", "license")
         return GroqError("Groq refused the request (403). The key may lack access to this "
                          "model, or your network/region is blocked.", "auth")
     if status == 404:
@@ -7260,9 +7271,42 @@ async def speak_text(page: ft.Page, prefs: "Prefs", text: str) -> None:
         page.update()
         page._tak_audio = audio
     except GroqError as ex:
-        toast(page, f"TTS failed: {ex.message}", error=True)
+        if getattr(ex, "kind", "") == "license":
+            _license_dialog(page, ex.message)
+        else:
+            toast(page, f"TTS failed: {ex.message}", error=True)
     except Exception as ex:  # noqa: BLE001
         toast(page, f"TTS failed: {ex}", error=True)
+
+
+async def _tts_license_dialog(page: ft.Page, message: str) -> None:
+    """TTS 403/license: explain + take the user straight to the Groq
+    console where the one-time model agreement lives."""
+    def _open():
+        asyncio.ensure_future(
+            open_url(page, "https://console.groq.com/playground"))
+    page.show_dialog(ft.AlertDialog(
+        modal=True,
+        title=ft.Text("One-time TTS license"),
+        content=ft.Text(message, size=TS_BODY_MD),
+        actions=[
+            ft.TextButton(content=ft.Text("Not now"),
+                          on_click=lambda e: _close()),
+            ft.FilledButton(content=ft.Text("Open Groq console"),
+                            on_click=lambda e: (_open(), _close())),
+        ],
+        actions_alignment=ft.MainAxisAlignment.END,
+    ))
+
+    def _close():
+        try:
+            page.pop_dialog()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _license_dialog(page: ft.Page, message: str) -> None:
+    asyncio.ensure_future(_tts_license_dialog(page, message))
 
 
 def _get_launcher(page: ft.Page) -> ft.UrlLauncher:
@@ -8376,6 +8420,7 @@ class ChatScreen:
             self._scroll_bottom()
             self.page.update()
             toast(self.page, f"Queued — {self._queued_count()} waiting")
+            write_widget_state(self.app)     # v1.11: widget snapshot
             return
 
         user_msg = Msg(role="user", content=text)
@@ -8438,6 +8483,7 @@ class ChatScreen:
         self.rebuild()
         self.page.update()
         toast(self.page, f"Cleared {had} queued message{'s' if had != 1 else ''}")
+        write_widget_state(self.app)         # v1.11: widget snapshot
 
     async def _resume_queue(self) -> None:
         """App was reopened with queued messages in this chat: show a toast
@@ -8580,6 +8626,9 @@ class ChatScreen:
             # auto-process the next queued message, if any (persisted queue)
             if self._queued_count():
                 self._drain_queue()
+            # v1.11: a finished stream changes usage + maybe the queue —
+            # refresh the home-screen widget snapshot
+            write_widget_state(self.app)
 
     def _paint_streaming(self, ai_msg: Msg) -> None:
         """Throttled repaint of only the streaming bubble (>=80ms apart)."""
@@ -9057,10 +9106,12 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
                 return
             sch.expired = False
         app.store.upsert_schedule(sch)
+        write_widget_state(app, force=True)   # v1.11: widget snapshot
         app.rebuild_current_view()
 
     def _delete(sch: Schedule):
         app.store.delete_schedule(sch.id)
+        write_widget_state(app, force=True)   # v1.11: widget snapshot
         app.rebuild_current_view()
 
     def _edit(sch: Schedule):
@@ -10313,8 +10364,9 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         app.store.save_prefs()
         page.update()
 
-    _tts_note = ("Reads replies aloud via Groq's Orpheus voice — uses your "
-                 "existing API key, nothing extra to sign up for.")
+    _tts_note = ("Reads replies aloud via Groq's Orpheus models — uses your "
+                 "existing API key. Groq gates TTS behind a one-time model "
+                 "license on console.groq.com — the app walks you there.")
     voice_dd = _voice_dd()
     voice_card = card(
         ft.Row([ft.Text("Read replies aloud", size=14, expand=True), tts_enabled_switch]),
@@ -11568,7 +11620,102 @@ def widget_clear_all_queues(app) -> int:
             app.page.update()
         except Exception:  # noqa: BLE001
             pass
+    write_widget_state(app, force=True)      # v1.11: widget snapshot
     return n
+
+
+def widget_state_json(app) -> dict:
+    """Snapshot for the native home-screen widgets (TakWidgets.kt reads
+    this exact schema from <data>/widgets.json)."""
+    try:
+        q = widget_queue_stats(app)
+        sc = widget_schedule_stats(app, 1)
+        lim = widget_limits_stats(app)
+        st = widget_status_stats(app)
+    except Exception:  # noqa: BLE001
+        q, sc, lim, st = [], [], {}, {}
+    attention = bool(st.get("attention"))
+    sub = (st.get("attention") and "Add your API key in Settings"
+           or (st.get("streaming") and "Reply streaming now"
+               or "Idle — ready when you are"))
+    req_used = max(0, lim.get("req_limit", 0) - lim.get("req_remaining", 0))
+    req_pct = int(round(100.0 * req_used / lim["req_limit"])) \
+        if lim.get("req_limit") else 0
+    tok_used = max(0, lim.get("tok_limit", 0) - lim.get("tok_remaining", 0))
+    tok_txt = (f"{tok_used:,} / {lim.get('tok_limit', 0):,}"
+               if lim.get("tok_limit") else f"{tok_used:,} tokens")
+    req_reset = (lim.get("req_reset") and "resets " + fmt_next_run(lim["req_reset"])
+                 or "")
+    target = ""
+    tid = getattr(app.prefs, "widget_target_chat", "")
+    if tid:
+        target = next((c.title or "New chat" for c in app.store.list_chats()
+                       if c.id == tid), "")
+    sch = sc[0] if sc else None
+    return {
+        "v": 1, "updated": time.time(),
+        "status": {"line": "Needs attention" if attention else "All good",
+                   "sub": sub, "waiting": st.get("queue_total", 0),
+                   "chats": st.get("chats", 0),
+                   "next": st.get("next_schedule") or "—"},
+        "queue": {"total": st.get("queue_total", 0),
+                  "chat": (q[0]["title"] if q else ""),
+                  "preview": (q[0]["preview"] if q else "")},
+        "schedules": ({"message": sch["schedule"].message,
+                       "chat": sch["title"], "when": sch["when"],
+                       "kind": {"once": "Once", "daily": "Daily",
+                                "weekly": "Weekly"}.get(sch["schedule"].kind,
+                                                        sch["schedule"].kind)}
+                      if sch else {"message": "", "chat": "", "when": "",
+                                   "kind": ""}),
+        "limits": {"fresh": bool(lim.get("has_window")),
+                   "req": f"{req_used} / {lim.get('req_limit', 0)}",
+                   "req_pct": req_pct, "req_reset": req_reset,
+                   "tok": tok_txt},
+        "quick": {"chat": target},
+    }
+
+
+def write_widget_state(app, force: bool = False) -> None:
+    """Persist the widget snapshot. Debounced (2s) unless force — called
+    from every state change AND on app pause, so the native widgets'
+    30-minute tick and on-resume refresh always see fresh data. Never
+    raises: a widget must not be able to crash the app."""
+    try:
+        now = time.time()
+        if not force and now - getattr(app, "_widget_last", 0.0) < 2.0:
+            return
+        app._widget_last = now
+        payload = json.dumps(widget_state_json(app), ensure_ascii=False,
+                             indent=1)
+        atomic_write(Path(app.store.dir) / "widgets.json", payload)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def check_widget_nav(app) -> None:
+    """A home-screen widget was tapped while the app was closed/hidden:
+    MainActivity/TakWidgetTapReceiver left widget-nav.json in the data
+    dir. Route there, then consume (delete) the file."""
+    try:
+        f = Path(app.store.dir) / "widget-nav.json"
+        if not f.is_file():
+            return
+        try:
+            nav = json.loads(f.read_text("utf-8")).get("open", "")
+        except (OSError, ValueError):
+            nav = ""
+        f.unlink(missing_ok=True)
+        if not nav:
+            return
+        if nav == "schedules":
+            app.open_schedules()
+        else:
+            if nav == "quick":
+                app.quick_focus = True
+            app.open_widgets()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def widget_send_prompt(app, chat_id: str, text: str) -> str:
@@ -11625,6 +11772,7 @@ async def widget_send_prompt(app, chat_id: str, text: str) -> str:
         return "error:" + str(ex)
     finally:
         app.scheduler.busy_chats.discard(chat.id)
+        write_widget_state(app)               # v1.11: widget snapshot
 
 
 # ================================================================== widgets
@@ -12052,7 +12200,27 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
         feedback,
     )
 
+    # native-widget banner: this page configures & previews what the
+    # launcher widgets show (they read <data>/widgets.json)
+    hs_banner = card(
+        ft.Row([
+            ft.Icon(ft.Icons.SMARTPHONE, size=20, color=accent),
+            ft.Column([
+                ft.Text("Home-screen widgets", size=TS_TITLE_SM,
+                        weight=ft.FontWeight.W_700),
+                ft.Text(
+                    "Add TakGroq widgets from your launcher: long-press the "
+                    "home screen → Widgets → TakGroq (Status, Queue, "
+                    "Scheduled, Limits, Quick prompt). They refresh every "
+                    "30 minutes, whenever you open the app, and on tap. "
+                    "The Quick-prompt widget sends to the chat picked below.",
+                    size=TS_BODY_SM, color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=3, expand=True),
+        ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+    )
+
     kids = [
+        section(ft.Icons.SMARTPHONE, "Native widgets", hs_banner),
         section(ft.Icons.DASHBOARD, "Status", status_card),
         section(ft.Icons.INBOX, "Queued messages", queue_card),
         section(ft.Icons.SCHEDULE, "Scheduled messages", sched_card),
@@ -12060,6 +12228,14 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
         section(ft.Icons.BOLT, "Quick prompt", prompt_card),
         ft.Container(height=8),
     ]
+    # a Quick-prompt widget tap wants the composer ready: focus it
+    if getattr(app, "quick_focus", False):
+        app.quick_focus = False
+        try:
+            prompt_field.focus()
+        except Exception:  # noqa: BLE001
+            pass
+
     return ft.SafeArea(
         expand=True,
         content=ft.Column([
@@ -12101,6 +12277,8 @@ class TakApp:
         self.chat_screen: Optional[ChatScreen] = None
         self._key_dialog_open = False
         self.scheduler = Scheduler(self)
+        self._widget_last: float = 0.0   # v1.11: last widgets.json write
+        self.quick_focus: bool = False   # v1.11: route to quick prompt
         self.search_query: str = ""        # v1.3: chats-page search
         self.chat_selection: set = set()  # v1.3: multi-select chat ids
         self._models_loading: bool = False  # v1.4: model list fetch in flight
@@ -12136,7 +12314,24 @@ class TakApp:
             page.on_resize = self._on_resize
         except Exception:  # noqa: BLE001
             pass
+        try:
+            # v1.11: pause → persist the widget snapshot (the native
+            # widgets refresh on resume); resume → route a widget tap
+            page.on_app_lifecycle_state_change = self._on_app_lifecycle
+        except Exception:  # noqa: BLE001
+            pass
         self.apply_theme()
+
+    def _on_app_lifecycle(self, e) -> None:
+        try:
+            state = str(getattr(e, "state", ""))
+        except Exception:  # noqa: BLE001
+            state = ""
+        if "pause" in state or "inactive" in state:
+            write_widget_state(self, force=True)
+        elif "resume" in state:
+            write_widget_state(self, force=True)
+            check_widget_nav(self)
 
     def _on_resize(self, e) -> None:
         """Viewport crossed the wide-column threshold → relayout."""
@@ -12519,8 +12714,8 @@ class TakApp:
 
         def _pick_date():
             dp = ft.DatePicker(value=picked_date[0],
-                               first_date=_datetime.now().date() - _datetime.timedelta(days=365),
-                               last_date=_datetime.now().date() + _datetime.timedelta(days=3650))
+                               first_date=_datetime.now().date() - _timedelta(days=365),
+                               last_date=_datetime.now().date() + _timedelta(days=3650))
             dp.on_dismiss = lambda e: _after_date(dp)
             page.show_dialog(dp)
 
@@ -12709,6 +12904,7 @@ class TakApp:
                     message=text, kind=kind_cur, at=at, interval=interval,
                     weekday=wd)
             self.store.upsert_schedule(sch)
+            write_widget_state(self, force=True)   # v1.11: widget snapshot
             self.scheduler.start()      # in case it isn't ticking yet
             toast(page, ("Updated ✓ " if is_edit else "Scheduled ✓ ")
                   + fmt_next_run(sch.next_run()))
@@ -13464,6 +13660,10 @@ async def app_main(page: ft.Page):
         asyncio.ensure_future(app.refresh_models(silent=True))
         # scheduler: fires due/overdue scheduled messages, then keeps ticking
         app.scheduler.start()
+    # v1.11: seed the home-screen widget state, then honor a widget tap
+    # that launched us (widget-nav.json routes to the right page)
+    write_widget_state(app, force=True)
+    check_widget_nav(app)
     app._render()
 
 

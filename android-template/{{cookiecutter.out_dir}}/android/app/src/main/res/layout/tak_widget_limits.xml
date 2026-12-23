@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TakGroq LIMITS widget (3x2): requests + tokens with a progress bar -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/tak_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/tak_widget_bg"
+    android:orientation="vertical"
+    android:padding="12dp">
+
+    <TextView
+        android:id="@+id/tak_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="TAKGROQ · LIMITS"
+        android:textSize="11sp"
+        android:textStyle="bold"
+        android:textColor="#FFF55036"
+        android:letterSpacing="0.08" />
+
+    <TextView
+        android:id="@+id/tak_line"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="5 / 30 requests"
+        android:textSize="17sp"
+        android:textStyle="bold"
+        android:textColor="#FFFFFFFF"
+        android:maxLines="1"
+        android:ellipsize="end" />
+
+    <ProgressBar
+        android:id="@+id/tak_bar"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:max="100"
+        android:progress="20"
+        android:progressTint="#FFF55036"
+        android:progressBackgroundTint="#33FFFFFF" />
+
+    <TextView
+        android:id="@+id/tak_sub"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:gravity="bottom"
+        android:text="4,000 tokens · resets in 5m"
+        android:textSize="12sp"
+        android:textColor="#B3FFFFFF"
+        android:maxLines="1"
+        android:ellipsize="end" />
+</LinearLayout>

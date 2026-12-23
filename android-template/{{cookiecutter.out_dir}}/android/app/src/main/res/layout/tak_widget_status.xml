@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TakGroq STATUS widget (3x2) -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/tak_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/tak_widget_bg"
+    android:orientation="vertical"
+    android:padding="12dp">
+
+    <TextView
+        android:id="@+id/tak_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="TAKGROQ · STATUS"
+        android:textSize="11sp"
+        android:textStyle="bold"
+        android:textColor="#FFF55036"
+        android:letterSpacing="0.08" />
+
+    <TextView
+        android:id="@+id/tak_line"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="All good"
+        android:textSize="17sp"
+        android:textStyle="bold"
+        android:textColor="#FFFFFFFF"
+        android:maxLines="1"
+        android:ellipsize="end" />
+
+    <TextView
+        android:id="@+id/tak_sub"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Idle — ready when you are"
+        android:textSize="12sp"
+        android:textColor="#B3FFFFFF"
+        android:maxLines="1"
+        android:ellipsize="end" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal"
+        android:gravity="bottom">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/tak_stat1"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="0"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFFFF"
+                android:maxLines="1" />
+
+            <TextView
+                android:id="@+id/tak_stat1_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="waiting"
+                android:textSize="10sp"
+                android:textColor="#80FFFFFF" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/tak_stat2"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="0"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFFFF"
+                android:maxLines="1" />
+
+            <TextView
+                android:id="@+id/tak_stat2_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="chats"
+                android:textSize="10sp"
+                android:textColor="#80FFFFFF" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/tak_stat3"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="—"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFFFF"
+                android:maxLines="1" />
+
+            <TextView
+                android:id="@+id/tak_stat3_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="next run"
+                android:textSize="10sp"
+                android:textColor="#80FFFFFF" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>
