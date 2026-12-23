@@ -24,3 +24,8 @@ dev_dependencies:
   flutter_lints: ^2.0.0
 flutter:
   uses-material-design: true
+  # v1.12: Persian UI font — baked into the template so every build
+  # bundles it into flutter_assets (flet's page.fonts serves it to the
+  # app as "fonts/Vazirmatn-Regular.ttf").
+  assets:
+    - assets/fonts/
