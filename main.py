@@ -11840,9 +11840,10 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
         ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
     # ================================================== 1 · status widget
-    def _tile(icon: str, value: str, label: str) -> ft.Container:
+    def _tile(icon: str, value: str, label: str,
+              flex: int = 1) -> ft.Container:
         return ft.Container(
-            expand=True,
+            expand=flex,
             padding=ft.Padding.all(12),
             bgcolor=(ft.Colors.SURFACE_CONTAINER_HIGH if dark
                      else ft.Colors.SURFACE_CONTAINER),
@@ -11855,7 +11856,8 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
                             expand=True),
                 ], spacing=6),
                 ft.Text(label.upper(), size=TS_LABEL_SM,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
+                        color=ft.Colors.with_opacity(0.75,
+                                                     ft.Colors.ON_SURFACE),
                         max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
             ], spacing=4, tight=True),
         )
@@ -11878,15 +11880,17 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
             ], spacing=2, expand=True),
         ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
         ft.Row([
-            _tile(ft.Icons.SMART_TOY_OUTLINED, st["model"], "Model"),
+            _tile(ft.Icons.SMART_TOY_OUTLINED, st["model"], "Model", flex=2),
             _tile(ft.Icons.FORUM_OUTLINED, str(st["chats"]), "Chats"),
-            _tile(ft.Icons.EXTENSION, str(st["plugins_on"]), "Plugins on"),
         ], spacing=8),
         ft.Row([
+            _tile(ft.Icons.EXTENSION, str(st["plugins_on"]), "Plugins on"),
             _tile(ft.Icons.INBOX_OUTLINED, str(st["queue_total"]), "Waiting"),
+        ], spacing=8),
+        ft.Row([
             _tile(ft.Icons.SCHEDULE_SEND, st["next_schedule"] or "—",
                   "Next run"),
-            _tile(ft.Icons.SPEED, st["limits_synced"], "Limits synced"),
+            _tile(ft.Icons.SPEED, st["limits_synced"], "Limits"),
         ], spacing=8),
     )
 
@@ -12219,13 +12223,16 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
             ft.Column([
                 ft.Text("Home-screen widgets", size=TS_TITLE_SM,
                         weight=ft.FontWeight.W_700),
-                ft.Text(
-                    "Add TakGroq widgets from your launcher: long-press the "
-                    "home screen → Widgets → TakGroq (Status, Queue, "
-                    "Scheduled, Limits, Quick prompt). They refresh every "
-                    "30 minutes, whenever you open the app, and on tap. "
-                    "The Quick-prompt widget sends to the chat picked below.",
-                    size=TS_BODY_SM, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Column([
+                    ft.Text("Long-press your home screen → Widgets → TakGroq.",
+                            size=TS_BODY_SM,
+                            color=ft.Colors.with_opacity(0.85,
+                                                         ft.Colors.ON_SURFACE)),
+                    ft.Text("5 widgets: Status · Queue · Scheduled · Limits · "
+                            "Quick prompt. Refresh: 30 min, app open, tap.",
+                            size=TS_BODY_SM,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                ], spacing=3),
             ], spacing=3, expand=True),
         ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
     )
