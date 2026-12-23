@@ -132,10 +132,41 @@ path traversal (`..`, absolute paths, symlinks) is rejected, files cap at
 1 MB, reads return at most 32 KB to the model. Plugin data (notes, todos,
 expenses…) lives in `<storage>/plugin-data/*.json` on this device only.
 
-## Writing your own plugin
+## Making your own plugin — the Plugin Studio
+
+**Settings → Plugins → "Create your own plugin"** opens the **Plugin
+Studio**: build a working plugin with a form — no coding.
+
+1. **Name it** and say what it does (the model reads the description to
+   decide when to call it); pick an icon and enable it.
+2. **Add tools**. Each tool has a name, a description and parameters
+   (name + type: string/number/boolean + required), and one of four
+   kinds:
+   - **Formula** — compute with your parameters: `weight / (height/100) ** 2`
+     (`+ - * / // % **`, sqrt/round/min/max…). Output text uses
+     `{{param}}` and `{{result}}` placeholders.
+   - **Web API** — call any JSON API: method, URL with `{{param}}`
+     placeholders (e.g. `https://api.site.com/x?q={{city}}`), optional POST
+     JSON body, a dotted **extract** path (`main.temp`, `list.0.name`), and
+     an output template.
+   - **Random pick** — random answer from a list you write (fortune
+     cookie, coin variants, team assignments).
+   - **Text** — a fixed template with `{{param}}` placeholders.
+3. **Test this tool** (⚡ on each card): enter sample values, see the real
+   output before saving.
+4. **Save & install** — the plugin is installed for every chat. *View
+   generated code* shows (and copies) the readable Python file the Studio
+   wrote; **Delete** removes the plugin.
+
+Editing later: the ✏️ button on your plugin's row reopens the form.
+Studio plugins are normal files in `<storage>/plugins/` — you can also
+edit them by hand.
+
+### Writing a plugin in Python
 
 Drop a `.py` file into `<app storage>/plugins/` exposing a `PLUGIN`
-instance. The framework API is pre-injected — no imports needed:
+instance (or use the Studio's code mode). The framework API is
+pre-injected — no imports needed:
 
 ```python
 # <storage>/plugins/mood.py
@@ -174,6 +205,9 @@ Rules of the framework:
 - Persistent plugin data: `_pdata_load(app, name, default)` /
   `_pdata_save(app, name, data)` → `<storage>/plugin-data/<name>.json`
   (see the notes/expenses plugins for the pattern).
+- v1.9: the injected API also includes `re`, `json`, `time`, `urllib`,
+  `_dt`, `_m`, `_rnd`, `_sec`, `_http_json`, `_http_bytes`, `_pnum` and
+  `_safe_eval(expr, env)` — the same helpers the built-in plugins use.
 
 ## The "never stop mid-answer" engine (bonus context)
 

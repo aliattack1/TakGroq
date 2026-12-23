@@ -1,5 +1,36 @@
 # TakGroq — Changelog
 
+## v1.9.0 — Plugin Studio: build your own plugins in the app
+
+**Settings → Plugins → "Create your own plugin"** — a full visual editor:
+
+- **Form mode (no code)**: name/description/icon, then add tools with
+  parameters (string/number/boolean, required flags) in four kinds —
+  **Formula** (safe arithmetic on your params), **Web API** (GET/POST +
+  JSON path extraction), **Random pick** (choice lists) and **Text**
+  (templates with `{{param}}` placeholders).
+- **⚡ Test this tool** per tool card: sample values → real output before
+  installing.
+- **Save & install** compiles the form to a readable `.py` in
+  `<storage>/plugins/`, reloads it live, and enables it — the model can
+  call it in the next reply. Rename and delete are handled cleanly
+  (old files removed, registrations dropped).
+- **View generated code** / **code mode**: hand-written or hand-edited
+  plugins open directly in a Python editor with Validate + Save; the
+  injected API grew to include `re`, `json`, `time`, `urllib`, `_dt`,
+  `_m`, `_rnd`, `_sec`, `_http_json`, `_pnum`, `_safe_eval`.
+- Studio-built plugins reopen in the form later (the definition rides
+  along as `STUDIO_DEF` inside the generated file); a ✏️ edit button
+  appears on every user plugin row in Settings.
+- Formulas coerce all parameters numerically, so string-typed params
+  still compute; JSON POST bodies keep valid quoting.
+
+Verification: 12 new test groups (134 total), 10/10 studio smoke checks,
+all screens msgpack-safe, and a full browser E2E — a plugin built
+entirely through the form ("Tip helper") was installed and the model
+called `tip_helper__double → 21 doubled is 42`.
+
+## v1.8.0 — 30 more plugins: 55 total across broad usage categories
 ## v1.8.0 — 30 more plugins: 55 total across broad usage categories
 
 Organized by category; tools appear to the model automatically, gated by
