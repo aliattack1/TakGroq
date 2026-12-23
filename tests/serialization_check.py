@@ -131,6 +131,36 @@ async def main() -> int:
 
     screens["settings"] = m.build_settings_page(app)
 
+    # v1.9: plugin studio page (form + code modes)
+    app.plugins.load_external()
+    app.open_studio()
+    screens["studio_form"] = m.build_studio_page(app)
+    app.studio_def = {
+        "studio": 1, "id": "", "name": "Ser pack", "icon": "STAR",
+        "description": "serialization walk", "enabled": True,
+        "tools": [
+            {"name": "calc", "description": "C", "kind": "formula",
+             "params": [{"name": "value", "type": "number",
+                         "description": "", "required": True}],
+             "expr": "value * 2", "output": "{{result}}",
+             "method": "GET", "url": "", "body": "", "extract": "",
+             "options": [], "text": ""},
+            {"name": "pick", "description": "P", "kind": "choice",
+             "params": [], "options": ["A", "B"], "output": "",
+             "expr": "", "method": "GET", "url": "", "body": "",
+             "extract": "", "text": ""},
+        ],
+    }
+    screens["studio_form_kinds"] = m.build_studio_page(app)
+    app.studio_mode = "code"
+    app.studio_code = ("class _T(Tool):\n    name = 'ping'\n"
+                       "    description = 'pong'\n    params = ()\n"
+                       "    def run(self, ctx, **kw):\n"
+                       "        return ToolResult.text('pong')\n\n"
+                       "PLUGIN = None\n")
+    screens["studio_code"] = m.build_studio_page(app)
+    app.view = "chats"
+
     # v1.3.0 surfaces
     # bubble with ALL new params (speaker button, code prefs, font size)
     for dark in (True, False):

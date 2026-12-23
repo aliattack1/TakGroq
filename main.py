@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 APP_PACKAGE = "com.takgroq.app"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -6969,6 +6969,7 @@ class PluginManager:
         self.store = store
         self._plugins: dict[str, Plugin] = {}
         self.load_errors: list[str] = []
+        self._external_ids: list[str] = []      # v1.9: for delete/rename
 
     # ---- registry
     def register(self, plugin: Plugin) -> None:
@@ -6989,6 +6990,7 @@ class PluginManager:
         except OSError:
             files = []
         import importlib.util as _ilu
+        loaded_ids: list[str] = []
         for f in files:
             try:
                 sp = _ilu.spec_from_file_location(f"tak_plugin_{f.stem}", f)
@@ -7005,10 +7007,17 @@ class PluginManager:
                 plug = getattr(mod, "PLUGIN", None)
                 if isinstance(plug, Plugin) and plug.id:
                     self.register(plug)
+                    loaded_ids.append(plug.id)
                 else:
                     self.load_errors.append(f"{f.name}: no PLUGIN instance")
             except Exception as ex:  # noqa: BLE001
                 self.load_errors.append(f"{f.name}: {ex}")
+        # v1.9: drop registrations whose file vanished (deleted/renamed
+        # in the Studio) so they disappear from Settings and the manifest
+        for pid in list(self._external_ids):
+            if pid not in loaded_ids:
+                self._plugins.pop(pid, None)
+        self._external_ids = loaded_ids
 
     # ---- enable flags + secrets (persisted in prefs, device-local)
     def is_enabled(self, pid: str) -> bool:
@@ -10049,6 +10058,22 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         if pm is None:
             return [ft.Text("Plugins unavailable")]
         rows = []
+        # v1.9: create your own plugin (opens the Plugin Studio)
+        rows.append(ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.ADD_CIRCLE, size=20, color=accent),
+                ft.Column([
+                    ft.Text("Create your own plugin", size=TS_BODY_MD,
+                            weight=ft.FontWeight.W_600),
+                    ft.Text("No code needed — build tools with a form "
+                            "(or write Python)",
+                            size=TS_LABEL_SM,
+                            color=ft.Colors.ON_SURFACE_VARIANT, max_lines=2),
+                ], spacing=2, expand=True),
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ink=True, on_click=lambda e: app.open_studio(),
+            padding=ft.Padding.symmetric(vertical=6),
+        ))
         for p in pm.all():
             enabled = pm.is_enabled(p.id)
             missing = p.missing_secrets(pm.secrets(p.id))
@@ -10077,11 +10102,24 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                         app.plugins.set_enabled(pid, e.control.value),
                         toast(page, ("Enabled" if e.control.value else "Disabled")
                               + " — affects new replies"))),
+                    *([ft.IconButton(icon=ft.Icons.EDIT_OUTLINED,
+                                     icon_size=18,
+                                     tooltip="Edit in Plugin Studio",
+                                     on_click=lambda e, pid=p.id:
+                                     app.open_studio(pid))]
+                      if _user_plugin(p.id) else []),
                 ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ink=True, on_click=lambda e, pid=p.id: app.open_plugin_sheet(pid),
                 padding=ft.Padding.symmetric(vertical=6),
             ))
         return rows
+
+    def _user_plugin(pid: str) -> bool:
+        """v1.9: is this plugin a file the Studio can edit?"""
+        try:
+            return (app.store.dir / "plugins" / (pid + ".py")).is_file()
+        except (OSError, AttributeError):
+            return False
 
     temp_val = ft.Text(f"{prefs.temperature:.1f}", size=TS_BODY_MD, color=ft.Colors.ON_SURFACE_VARIANT)
     temp_slider = ft.Slider(min=0, max=2, divisions=20, value=prefs.temperature,
@@ -10528,6 +10566,414 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                 section(ft.Icons.INFO_OUTLINE, "About", about_card),
                 ft.Container(height=24),
             ], spacing=12, padding=ft.Padding.symmetric(vertical=16, horizontal=16), expand=True),
+        ], spacing=0, expand=True),
+    )
+
+
+# ================================================================== studio
+def build_studio_page(app: "TakApp") -> ft.Control:
+    """v1.9 Plugin Studio: build a custom plugin with a form — or in
+    Python (code mode). Saving installs it for every chat."""
+    page = app.page
+    dark = app.dark
+    accent = ACCENT if dark else ACCENT_DARK
+    d = app.studio_def or _studio_def_new()
+    KIND_LABELS = {"formula": "Formula", "http": "Web API",
+                   "choice": "Random pick", "template": "Text"}
+
+    def card(*controls) -> ft.Container:
+        return ft.Container(
+            content=ft.Column(list(controls), spacing=12),
+            padding=ft.Padding.all(16),
+            bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
+            border_radius=R_CARD,
+        )
+
+    def section(icon: str, title: str, *controls) -> ft.Column:
+        return ft.Column([
+            ft.Row([
+                ft.Icon(icon, size=14, color=accent),
+                ft.Text(title.upper(), size=TS_LABEL_SM,
+                        weight=ft.FontWeight.W_700, color=accent),
+            ], spacing=6),
+            *controls,
+        ], spacing=8)
+
+    def _rend():
+        app._render()
+
+    # ------------------------------------------------------------ code mode
+    if app.studio_mode == "code":
+        code_field = ft.TextField(
+            value=app.studio_code or "", multiline=True, min_lines=16,
+            max_lines=28, border_radius=R_FIELD, filled=True,
+            on_change=lambda e: setattr(app, "studio_code",
+                                        e.control.value or ""))
+
+        def _validate(_e=None):
+            plug, err = _studio_exec(app.studio_code or "", "tak_studio_check")
+            if plug is None:
+                toast(page, "Not valid yet: " + err, error=True)
+            else:
+                toast(page, "Valid — " + plug.name + " with "
+                      + str(len(plug.tools())) + " tool(s)")
+
+        kids = [
+            section(ft.Icons.TERMINAL, "Python source", card(
+                ft.Text("A .py file exposing PLUGIN = a Plugin instance. The "
+                        "framework API is pre-injected — no imports: Tool, "
+                        "ToolParam, ToolResult, Plugin, ft, _safe_eval, "
+                        "_http_json, _pnum, _rnd, json, urllib, re, time…",
+                        size=TS_LABEL_SM,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+                code_field)),
+            ft.Row([
+                ft.OutlinedButton(content=ft.Text("Validate"),
+                                  icon=ft.Icons.CHECK_OUTLINED,
+                                  on_click=_validate),
+                ft.FilledButton(content=ft.Text("Save & install"),
+                                icon=ft.Icons.SAVE, expand=True,
+                                style=ft.ButtonStyle(
+                                    shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+                                on_click=lambda e: app.studio_save_code(
+                                    app.studio_code or "")),
+            ], spacing=10),
+        ]
+        if app.studio_pid:
+            kids.append(ft.TextButton(
+                content=ft.Text("Delete this plugin"),
+                icon=ft.Icons.DELETE_OUTLINE,
+                style=ft.ButtonStyle(color=ft.Colors.ERROR),
+                on_click=lambda e: app.studio_delete()))
+        return ft.SafeArea(
+            expand=True,
+            content=ft.Column([
+                ft.AppBar(
+                    leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                                          on_click=lambda e: app.back()),
+                    title=ft.Text("Plugin Studio — code",
+                                  weight=ft.FontWeight.W_600),
+                    center_title=True, bgcolor=ft.Colors.SURFACE,
+                ),
+                ft.ListView(kids, spacing=12, expand=True,
+                            padding=ft.Padding.symmetric(vertical=16,
+                                                         horizontal=16)),
+            ], spacing=0, expand=True),
+        )
+
+    # ------------------------------------------------------------ form mode
+    def _field(label: str, value, key: str, t: Optional[dict] = None,
+               multiline: bool = False, hint: str = "") -> ft.TextField:
+        tf = ft.TextField(
+            label=label, value=str(value or ""), dense=True,
+            border_radius=R_FIELD, filled=True,
+            hint_text=hint or None,
+            multiline=multiline,
+            min_lines=2 if multiline else 1,
+            max_lines=6 if multiline else 1,
+        )
+
+        def _store(_e=None):
+            v = tf.value or ""
+            if t is None:
+                d[key] = v
+            else:
+                t[key] = v
+        tf.on_blur = _store
+        if not multiline:
+            tf.on_submit = _store
+        return tf
+
+    # ---- test dialog
+    def _test_dialog(ti: int) -> None:
+        t = (d.get("tools") or [{}])[ti]
+        fmap = {}
+        fields = []
+        for p in (t.get("params") or []):
+            f = ft.TextField(
+                label=str(p.get("name") or "value"), dense=True, filled=True,
+                border_radius=R_FIELD,
+                hint_text=(str(p.get("type") or "string")
+                           + (" · required" if p.get("required", True)
+                              else " · optional")))
+            fmap[str(p.get("name"))] = f
+            fields.append(f)
+        if not fields:
+            fields.append(ft.Text("No parameters — runs directly.",
+                                  size=TS_BODY_MD,
+                                  color=ft.Colors.ON_SURFACE_VARIANT))
+        result = ft.Text("", size=TS_BODY_MD, selectable=True)
+
+        async def _run(_e=None):
+            args = {k: f.value for k, f in fmap.items()}
+            result.value = "Testing…"
+            result.color = ft.Colors.ON_SURFACE_VARIANT
+            page.update()
+            try:
+                res = await asyncio.to_thread(
+                    _studio_test_tool, app, d, str(t.get("name") or ""), args)
+            except Exception as ex:  # noqa: BLE001
+                res = ToolResult.error("Test crashed: " + str(ex))
+            result.value = ("OK: " if res.ok else "Error: ") + res.output
+            result.color = (ft.Colors.SECONDARY if res.ok
+                            else ft.Colors.ERROR)
+            try:
+                page.update()
+            except Exception:  # noqa: BLE001
+                pass
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Test — " + str(t.get("name") or "tool"),
+                          weight=ft.FontWeight.W_600),
+            content=ft.Container(
+                width=360,
+                content=ft.Column(fields + [result], spacing=10, tight=True,
+                                  scroll=ft.ScrollMode.AUTO)),
+            actions=[
+                ft.TextButton("Close", on_click=lambda e: page.pop_dialog()),
+                ft.FilledButton(content=ft.Text("Run test"), on_click=_run),
+            ],
+        )
+        page.show_dialog(dlg)
+
+    # ---- one parameter row
+    def _param_row(t: dict, j: int) -> ft.Control:
+        p = t.setdefault("params", [])[j]
+        pn = ft.TextField(
+            label="name", value=str(p.get("name") or ""), dense=True,
+            filled=True, border_radius=R_FIELD, expand=True,
+            on_change=lambda e: p.__setitem__("name", e.control.value or ""))
+        pt = ft.Dropdown(
+            dense=True, filled=True, border_radius=R_FIELD, width=104,
+            value=p.get("type") if p.get("type") in STUDIO_PARAM_TYPES
+            else "string",
+            options=[ft.DropdownOption(x) for x in STUDIO_PARAM_TYPES],
+            on_select=lambda e: p.__setitem__("type",
+                                              e.control.value or "string"))
+        pr = ft.Switch(
+            value=bool(p.get("required", True)), tooltip="Required?",
+            on_change=lambda e: p.__setitem__("required", e.control.value))
+        px = ft.IconButton(
+            icon=ft.Icons.CLOSE, icon_size=16, tooltip="Remove parameter",
+            on_click=lambda e: (t["params"].pop(j), _rend()))
+        return ft.Row([pn, pt, pr, px], spacing=8,
+                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+    # ---- one tool card
+    def _tool_card(i: int, t: dict) -> ft.Control:
+        kind = t.get("kind") if t.get("kind") in STUDIO_KINDS else "formula"
+        kind_seg = ft.SegmentedButton(
+            segments=[ft.Segment(value=k, label=ft.Text(KIND_LABELS[k],
+                                                        size=TS_LABEL_SM))
+                      for k in STUDIO_KINDS],
+            selected=[kind], allow_empty_selection=False,
+            on_change=lambda e: (
+                t.__setitem__("kind", (list(e.control.selected)
+                                       or [kind])[0]), _rend()))
+        kids: list = [
+            ft.Row([
+                ft.Text("Tool " + str(i + 1), size=TS_BODY_MD,
+                        weight=ft.FontWeight.W_700),
+                ft.Container(expand=True),
+                ft.IconButton(icon=ft.Icons.BOLT_OUTLINED, icon_size=18,
+                              tooltip="Test this tool",
+                              on_click=lambda e: _test_dialog(i)),
+                ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=18,
+                              tooltip="Remove tool",
+                              on_click=lambda e: (d["tools"].pop(i), _rend())),
+            ], spacing=4),
+            _field("Tool name — the model calls this", t.get("name"),
+                   "name", t, hint="letters, digits, underscore"),
+            _field("Description — when should the model use it?",
+                   t.get("description"), "description", t, multiline=True),
+            kind_seg,
+        ]
+        # parameters
+        pcount = len(t.setdefault("params", []))
+        kids.append(ft.Row([
+            ft.Text("Parameters", size=TS_LABEL_SM,
+                    weight=ft.FontWeight.W_700),
+            ft.Container(expand=True),
+            ft.IconButton(icon=ft.Icons.ADD, icon_size=16,
+                          tooltip="Add parameter",
+                          on_click=lambda e: (
+                              t["params"].append(
+                                  {"name": "value" + str(len(t["params"]) + 1),
+                                   "type": "string", "description": "",
+                                   "required": True}), _rend())),
+        ], spacing=6))
+        for j in range(pcount):
+            kids.append(_param_row(t, j))
+        if not pcount:
+            kids.append(ft.Text("No parameters — the tool runs bare.",
+                                size=TS_LABEL_SM,
+                                color=ft.Colors.ON_SURFACE_VARIANT))
+        kids.append(ft.Divider())
+        # kind-specific fields
+        if kind == "formula":
+            kids.append(_field("Formula", t.get("expr"), "expr", t,
+                               hint="weight / (height/100) ** 2 — use parameter "
+                                    "names, + - * / ** sqrt round max min"))
+            kids.append(_field("Output text", t.get("output"), "output", t,
+                               hint="Your BMI is {{result}} ({{weight}} kg)"))
+        elif kind == "http":
+            method_seg = ft.SegmentedButton(
+                segments=[ft.Segment(value="GET", label=ft.Text("GET",
+                                                                size=TS_LABEL_SM)),
+                          ft.Segment(value="POST", label=ft.Text("POST",
+                                                                 size=TS_LABEL_SM))],
+                selected=[t.get("method") if t.get("method") in ("GET", "POST")
+                          else "GET"],
+                allow_empty_selection=False,
+                on_change=lambda e: t.__setitem__(
+                    "method", (list(e.control.selected) or ["GET"])[0]))
+            kids.append(method_seg)
+            kids.append(_field("URL", t.get("url"), "url", t,
+                               hint="https://api.site.com/data?city={{city}}"))
+            if t.get("method") == "POST":
+                kids.append(_field("POST body (JSON, optional)",
+                                   t.get("body"), "body", t, multiline=True,
+                                   hint='{"q": "{{query}}"}'))
+            kids.append(_field("Extract — dotted path in the response (optional)",
+                               t.get("extract"), "extract", t,
+                               hint="main.temp or list.0.name"))
+            kids.append(_field("Output text", t.get("output"), "output", t,
+                               hint="Air quality in {{city}}: {{result}}"))
+        elif kind == "choice":
+            opt_f = ft.TextField(
+                label="Options — one per line", dense=True, filled=True,
+                border_radius=R_FIELD, multiline=True, min_lines=3, max_lines=8,
+                value="\n".join(str(o) for o in (t.get("options") or [])))
+
+            def _store_opts(_e=None):
+                t["options"] = [ln.strip() for ln in (opt_f.value or "").splitlines()
+                                if ln.strip()]
+            opt_f.on_blur = _store_opts
+            kids.append(opt_f)
+        else:                                     # template
+            kids.append(_field("Text to output", t.get("text"), "text", t,
+                               multiline=True,
+                               hint="Use placeholders like {{name}}"))
+        return card(*kids)
+
+    # ---- meta card
+    name_f = _field("Plugin name", d.get("name"), "name",
+                    hint="e.g. Run tracker")
+    name_f.expand = True
+    icon_dd = ft.Dropdown(
+        label="Icon", dense=True, filled=True, border_radius=R_FIELD,
+        value=d.get("icon") if d.get("icon") in STUDIO_ICONS else "EXTENSION",
+        options=[ft.DropdownOption(i) for i in STUDIO_ICONS],
+        on_select=lambda e: d.__setitem__("icon",
+                                          e.control.value or "EXTENSION"))
+    enabled_sw = ft.Switch(
+        value=bool(d.get("enabled", True)),
+        on_change=lambda e: d.__setitem__("enabled", e.control.value))
+    meta_card = card(
+        ft.Row([name_f,
+                ft.Icon(getattr(ft.Icons, icon_dd.value or "EXTENSION"),
+                        size=28, color=accent)], spacing=10),
+        _field("What does this plugin do? (the model reads this)",
+               d.get("description"), "description", multiline=True,
+               hint="Helpers for my daily runs and workouts"),
+        icon_dd,
+        ft.Row([ft.Text("Enabled — tools offered to the model",
+                        size=TS_BODY_MD, expand=True), enabled_sw]),
+    )
+
+    # ---- tools
+    tool_cards = [_tool_card(i, t)
+                  for i, t in enumerate(d.get("tools") or [])]
+    add_tool = ft.OutlinedButton(
+        icon=ft.Icons.ADD, content=ft.Text("Add tool"),
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+        on_click=lambda e: (d.setdefault("tools", []).append(
+            _studio_tool_new("tool_" + str(len(d.get("tools", [])) + 1))),
+            _rend()))
+
+    # ---- view code dialog
+    def _view_code(_e=None) -> None:
+        try:
+            src = _studio_generate_code(d)
+        except Exception as ex:  # noqa: BLE001
+            toast(page, "Can't generate code yet: " + str(ex), error=True)
+            return
+        code = ft.TextField(value=src, multiline=True, min_lines=14,
+                            max_lines=22, read_only=True,
+                            border_radius=R_FIELD, filled=True)
+
+        async def _copy(_e=None):
+            await copy_text(page, src)
+            toast(page, "Copied the plugin source")
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Generated Python code",
+                          weight=ft.FontWeight.W_600),
+            content=ft.Container(
+                width=420,
+                content=ft.Column([code], tight=True,
+                                  scroll=ft.ScrollMode.AUTO)),
+            actions=[
+                ft.TextButton(content=ft.Text("Copy"), icon=ft.Icons.CONTENT_COPY,
+                              on_click=lambda e: asyncio.ensure_future(_copy())),
+                ft.TextButton("Close", on_click=lambda e: page.pop_dialog()),
+            ],
+        )
+        page.show_dialog(dlg)
+
+    # ---- install section
+    install_card = card(
+        ft.FilledButton(
+            content=ft.Text("Save & install"), icon=ft.Icons.SAVE,
+            expand=True,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+            on_click=lambda e: app.studio_save_form()),
+        ft.OutlinedButton(
+            content=ft.Text("View generated code"),
+            icon=ft.Icons.CODE_OUTLINED, expand=True,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
+            on_click=_view_code),
+    )
+    if app.studio_pid:
+        install_card.content.controls.append(
+            ft.TextButton(
+                content=ft.Text("Delete this plugin"),
+                icon=ft.Icons.DELETE_OUTLINE,
+                style=ft.ButtonStyle(color=ft.Colors.ERROR),
+                on_click=lambda e: app.studio_delete()))
+
+    kids = [
+        ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.AUTO_AWESOME, size=16, color=accent),
+                ft.Text("Fill the form, Save & install — then just ask in any "
+                        "chat. Everything stays on this device.",
+                        size=TS_LABEL_SM,
+                        color=ft.Colors.ON_SURFACE_VARIANT, expand=True),
+            ], spacing=8),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+            bgcolor=ft.Colors.with_opacity(0.08, accent),
+            border_radius=R_CARD,
+        ),
+        section(ft.Icons.EXTENSION, "Plugin", meta_card),
+        section(ft.Icons.CONSTRUCTION, "Tools",
+                *(tool_cards + [add_tool])),
+        section(ft.Icons.SAVE, "Install", install_card),
+    ]
+    return ft.SafeArea(
+        expand=True,
+        content=ft.Column([
+            ft.AppBar(
+                leading=ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                                      on_click=lambda e: app.back()),
+                title=ft.Text("Plugin Studio", weight=ft.FontWeight.W_600),
+                center_title=True, bgcolor=ft.Colors.SURFACE,
+            ),
+            ft.ListView(kids, spacing=12, expand=True,
+                        padding=ft.Padding.symmetric(vertical=16,
+                                                     horizontal=16)),
         ], spacing=0, expand=True),
     )
 
