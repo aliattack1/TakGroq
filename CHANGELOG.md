@@ -1,5 +1,60 @@
 # TakGroq — Changelog
 
+## v1.8.0 — 30 more plugins: 55 total across broad usage categories
+
+Organized by category; tools appear to the model automatically, gated by
+the same permission system and Settings → Plugins toggles as before.
+
+### Files & personal data
+- **Events countdown** — saved events with live days-remaining.
+- **Habit tracker** — daily check-ins with streak counting.
+- **Expenses & budget** — log expenses, monthly category totals, budget
+  with over-spend flag.
+- **Subscriptions** (off) — recurring costs with monthly-equivalent total.
+- **Flashcards** (off) — quizzes return questions only; answers are graded
+  against the stored card.
+- **Read-later bookmarks** (off).
+
+### Knowledge & web
+- **Country facts** (off) — capital, region, income level, population via
+  World Bank open data (restcountries v3.1 was deprecated mid-release;
+  migrated).
+- **Book search** (off) — Open Library. **Recipes** (off) — TheMealDB.
+- **Public holidays** (off) — Nager.Date. **RSS reader** (off) — any feed.
+- **Search chat history** — across every past conversation, fully local.
+
+### Utilities, money, health, learning
+- **Numbers & numerals** (off) — number facts, Roman numerals, base 2-36.
+- **Text diff** — unified diffs. **Text analysis** (off) — similarity,
+  keyword frequency.
+- **Finance calculators** (off) — loans, compound interest, savings goals.
+- **Shopping helpers** — unit-price comparison, tip split, discounts.
+- **Health calculators** — BMI, calorie needs (Mifflin-St Jeor), water.
+- **Grades & GPA** (off) — weighted GPA, grade-needed-on-final.
+- **Passwords** gained `pwned_check` (HaveIBeenPwned k-anonymity: only a
+  5-character SHA-1 prefix leaves the device).
+
+### Calendars & sky
+- **Calendars** — Gregorian ↔ Jalali (Persian) ↔ Hijri (approximate) date
+  conversion, month grids, age calculator. 84-year roundtrip-tested.
+- **Sun & moon** (off) — sunrise/sunset for any place, moon phase.
+- **World clock** (off) — several cities at once. **Prayer times** (off).
+
+### Dev & IT (all off)
+- **Regex tester**, **UUIDs/hashes/tokens**, **Subnet calculator**
+  (IPv4 CIDR), **IP & network** (public IP, DNS, port checks).
+
+### Entertainment (off)
+- **Fun & games** — jokes, quotes, trivia, magic 8-ball.
+- **Music search** — iTunes with 30s previews.
+
+### Notes
+- Default-on set stays lean: 27 plugins / 80 tools ≈ 26 KB; everything
+  else is one tap away in Settings → Plugins.
+- 26 new test groups (122 total), all screens still msgpack-safe; 15/15
+  live service checks pass in the sandbox.
+
+## v1.7.0 — 20 new plugins (25 total)
 ## v1.7.0 — 20 new plugins (25 total)
 
 Every tool below is available to the model as a function call, with the
