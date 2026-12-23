@@ -2405,9 +2405,10 @@ class TimePlugin(Plugin):
 _MATH_FUNCS = {}
 
 
-def _safe_eval(expr: str):
+def _safe_eval(expr: str, env: Optional[dict] = None):
     """Evaluate an arithmetic expression without eval(). Returns
-    (ok, value_or_error)."""
+    (ok, value_or_error). env optionally binds variable names to numbers
+    (used by the Plugin Studio formula tools)."""
     import operator as _op
     bins = {_ast.Add: _op.add, _ast.Sub: _op.sub, _ast.Mult: _op.mul,
             _ast.Div: _op.truediv, _ast.FloorDiv: _op.floordiv,
@@ -2420,6 +2421,9 @@ def _safe_eval(expr: str):
              "ceil": _m.ceil, "min": min, "max": max, "hypot": _m.hypot,
              "degrees": _m.degrees, "radians": _m.radians}
     consts = {"pi": _m.pi, "e": _m.e, "tau": _m.tau}
+    env = {k: v for k, v in (env or {}).items()
+           if isinstance(k, str) and isinstance(v, (int, float))
+           and not isinstance(v, bool)}
     expr = str(expr or "").strip().replace("^", "**")
     if not expr or len(expr) > 300:
         return False, "Expression missing or too long."
@@ -2432,6 +2436,8 @@ def _safe_eval(expr: str):
         if isinstance(node, _ast.Constant) and isinstance(node.value, (int, float)):
             return node.value
         if isinstance(node, _ast.Name):
+            if node.id in env:
+                return env[node.id]
             if node.id in consts:
                 return consts[node.id]
             raise ValueError(f"unknown name '{node.id}'")
@@ -6988,9 +6994,12 @@ class PluginManager:
                 sp = _ilu.spec_from_file_location(f"tak_plugin_{f.stem}", f)
                 mod = _ilu.module_from_spec(sp)
                 # the framework API is pre-injected: plugins just subclass,
-                # no imports needed
+                # no imports needed (v1.9: + stdlib + helper modules)
                 for _api in ("Plugin", "Tool", "ToolResult", "ToolParam",
-                             "SecretSpec", "ft"):
+                             "SecretSpec", "ft",
+                             "re", "json", "time", "urllib", "_dt", "_m",
+                             "_rnd", "_sec", "_http_json", "_http_bytes",
+                             "_pnum", "_safe_eval"):
                     setattr(mod, _api, globals()[_api])
                 sp.loader.exec_module(mod)
                 plug = getattr(mod, "PLUGIN", None)
@@ -10523,7 +10532,450 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     )
 
 
-# ============================================================ app shell
+# ================================================ v1.9 · plugin studio engine
+# The Studio lets users build plugins visually: a JSON "definition" is
+# validated, then compiled to a normal readable .py file in
+# <storage>/plugins/ that the standard external loader picks up. The
+# definition is embedded as STUDIO_DEF so the form can re-open it later;
+# hand-written or hand-edited files simply open in code mode.
+
+STUDIO_INJECT = ("Plugin", "Tool", "ToolResult", "ToolParam", "SecretSpec",
+                 "ft", "re", "json", "time", "urllib", "_dt", "_m", "_rnd",
+                 "_sec", "_http_json", "_http_bytes", "_pnum", "_safe_eval")
+
+STUDIO_ICONS = ("EXTENSION", "STAR", "BOLT", "CALCULATE", "TEXT_SNIPPET",
+                "MONITOR_HEART", "SHOPPING_CART", "SCHOOL", "MUSIC_NOTE",
+                "PUBLIC", "WIFI", "CODE", "SCIENCE", "SAVINGS", "FAVORITE",
+                "VIEW_IN_AR", "TRAVEL_EXPLORE", "SMART_TOY", "EGG", "WORK",
+                "SPORTS_ESPORTS", "RESTAURANT", "FLIGHT", "CAMERA_ALT")
+
+STUDIO_KINDS = ("formula", "http", "choice", "template")
+
+STUDIO_PARAM_TYPES = ("string", "number", "boolean")
+
+
+def _studio_slug(name: str, max_len: int = 28) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
+    return s[:max_len]
+
+
+def _studio_tool_new(name: str = "my_tool", kind: str = "formula") -> dict:
+    return {"name": name, "description": "", "kind": kind, "params": [],
+            "expr": "", "method": "GET", "url": "", "body": "",
+            "extract": "", "options": [], "text": "", "output": ""}
+
+
+def _studio_def_new() -> dict:
+    return {"id": "", "name": "", "icon": "EXTENSION", "description": "",
+            "enabled": True,
+            "tools": [_studio_tool_new()]}
+
+
+def _studio_expr_names(expr: str) -> set:
+    """Free variable names in a formula expression (AST walk)."""
+    try:
+        tree = _ast.parse(str(expr or ""), mode="eval")
+    except SyntaxError:
+        return set()
+    names = set()
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Name):
+            names.add(node.id)
+    return names - {"sqrt", "sin", "cos", "tan", "log", "log2", "log10",
+                    "log1p", "exp", "abs", "round", "floor", "ceil", "min",
+                    "max", "hypot", "degrees", "radians", "pi", "e", "tau"}
+
+
+def _studio_placeholders(text: str) -> set:
+    """{{name}} placeholders used in a template string."""
+    return set(re.findall(r"{{([a-zA-Z0-9_]+)}}", str(text or "")))
+
+
+def _studio_validate(app, d: dict) -> list:
+    """All problems with a definition, as short strings (empty = valid)."""
+    errors = []
+    name = str(d.get("name") or "").strip()
+    pid = _studio_slug(d.get("id") or name)
+    if not name:
+        errors.append("Give the plugin a name.")
+    if len(pid) < 2:
+        errors.append("The name needs at least 2 letters or digits.")
+    editing = getattr(app, "studio_pid", None)
+    pfile = app.store.dir / "plugins" / (pid + ".py") if pid else None
+    if pid and pfile is not None and pfile.exists() and pid != editing:
+        errors.append("A plugin file for '" + pid
+                      + "' already exists — pick another name.")
+    if (pid and app.plugins.get(pid) is not None and pfile is not None
+            and not pfile.exists() and pid != editing):
+        errors.append("'" + pid + "' collides with a built-in plugin id.")
+    if pid in ("chats", "chat", "settings", "search", "studio",
+               "schedules", "onboarding"):
+        errors.append("'" + pid + "' is a reserved id.")
+    icon = str(d.get("icon") or "EXTENSION")
+    if not hasattr(ft.Icons, icon):
+        errors.append("Unknown icon '" + icon + "'.")
+    tools = d.get("tools") or []
+    if not tools:
+        errors.append("Add at least one tool.")
+    seen = set()
+    for i, t in enumerate(tools, 1):
+        tn = _studio_slug(t.get("name") or "", 40)
+        label = "Tool " + str(i)
+        if len(tn) < 2:
+            errors.append(label + ": give it a name.")
+            continue
+        if tn in seen:
+            errors.append(label + ": '" + tn + "' is used twice.")
+        seen.add(tn)
+        if not str(t.get("description") or "").strip():
+            errors.append(label + " (" + tn + "): describe what it does — "
+                          "the model needs this to pick the tool.")
+        pnames = set()
+        for p in (t.get("params") or []):
+            pn = _studio_slug(p.get("name") or "", 24)
+            if not pn:
+                errors.append(label + ": a parameter needs a name.")
+            elif pn in pnames:
+                errors.append(label + ": parameter '" + pn
+                              + "' is defined twice.")
+            pnames.add(pn)
+            if p.get("type") not in STUDIO_PARAM_TYPES:
+                errors.append(label + " (" + tn + "): parameter type must "
+                              "be string, number or boolean.")
+        kind = t.get("kind")
+        if kind not in STUDIO_KINDS:
+            errors.append(label + " (" + tn + "): unknown kind '" + str(kind) + "'.")
+            continue
+        if kind == "formula":
+            expr = str(t.get("expr") or "").strip()
+            if not expr:
+                errors.append(label + " (" + tn + "): write the formula.")
+            else:
+                free = _studio_expr_names(expr)
+                bad = free - pnames
+                if bad:
+                    errors.append(label + " (" + tn
+                                  + "): formula uses '"
+                                  + ", ".join(sorted(bad))
+                                  + "' which isn't a parameter.")
+                else:
+                    env = {n: 1.0 for n in free}
+                    ok, why = _safe_eval(expr, env)
+                    if not ok:
+                        errors.append(label + " (" + tn
+                                      + "): formula doesn't compute ("
+                                      + str(why) + ").")
+            out = str(t.get("output") or "").strip()
+            if not out:
+                errors.append(label + " (" + tn + "): write the output "
+                              "text (use {{result}} for the value).")
+            extra = _studio_placeholders(out) - pnames - {"result"}
+            if extra:
+                errors.append(label + " (" + tn + "): output uses unknown "
+                              "placeholders: " + ", ".join(sorted(extra)) + ".")
+        elif kind == "http":
+            url = str(t.get("url") or "").strip()
+            if not _ok_url(url):
+                errors.append(label + " (" + tn + "): URL must start with "
+                              "https:// or http://.")
+            else:
+                bad = _studio_placeholders(url) - pnames
+                if bad:
+                    errors.append(label + " (" + tn + "): URL uses unknown "
+                                  "placeholders: " + ", ".join(sorted(bad)) + ".")
+            body = str(t.get("body") or "")
+            if body:
+                bad = _studio_placeholders(body) - pnames
+                if bad:
+                    errors.append(label + " (" + tn + "): body uses unknown "
+                                  "placeholders: " + ", ".join(sorted(bad)) + ".")
+            ex = str(t.get("extract") or "").strip()
+            if ex and not re.fullmatch(r"[a-zA-Z0-9_.\[\]-]+", ex):
+                errors.append(label + " (" + tn + "): extract must be a "
+                              "dotted path like main.temp or list.0.name.")
+            out = str(t.get("output") or "").strip()
+            if not out:
+                errors.append(label + " (" + tn + "): write the output "
+                              "text (use {{result}} for the value).")
+            extra = _studio_placeholders(out) - pnames - {"result"}
+            if extra:
+                errors.append(label + " (" + tn + "): output uses unknown "
+                              "placeholders: " + ", ".join(sorted(extra)) + ".")
+        elif kind == "choice":
+            opts = [o for o in (t.get("options") or [])
+                    if str(o or "").strip()]
+            if len(opts) < 2:
+                errors.append(label + " (" + tn + "): list at least 2 "
+                              "options.")
+        elif kind == "template":
+            if not str(t.get("text") or "").strip():
+                errors.append(label + " (" + tn + "): write the text to "
+                              "output.")
+            extra = _studio_placeholders(t.get("text")) - pnames
+            if extra:
+                errors.append(label + " (" + tn + "): text uses unknown "
+                              "placeholders: " + ", ".join(sorted(extra)) + ".")
+    return errors
+
+
+def _studio_generate_code(d: dict) -> str:
+    """Definition -> readable plugin source (the loader runs this file)."""
+    pid = _studio_slug(d.get("id") or d.get("name"))
+    name = str(d.get("name") or pid).replace('"', "'")
+    desc = str(d.get("description") or "").replace('"', "'")
+    icon = str(d.get("icon") or "EXTENSION")
+
+    def esc(v) -> str:
+        """Escape user text for a double-quoted single-line literal."""
+        t = str(v or "").replace(chr(92), chr(92) * 2).replace('"', "'")
+        t = t.replace(chr(10), chr(92) + "n").replace(chr(13), "")
+        return t
+
+    def esc_block(v) -> str:
+        """Like esc but keeps newlines as backslash-n (same thing)."""
+        return esc(v)
+
+    def tpl_params(params) -> str:
+        rows = []
+        for p in (params or []):
+            pn = _studio_slug(p.get("name") or "", 24)
+            pt = p.get("type") if p.get("type") in STUDIO_PARAM_TYPES else "string"
+            pd = esc(p.get("description") or "")
+            req = "True" if p.get("required", True) else "False"
+            rows.append('        ToolParam("' + pn + '", "' + pt
+                        + '", "' + pd + '", required=' + req + '),')
+        if not rows:
+            rows = ["        # no parameters — the model calls it bare"]
+        return "\n\n".join(rows)
+
+    def run_sig(params) -> str:
+        base = ["ctx"]
+        for p in (params or []):
+            pn = _studio_slug(p.get("name") or "", 24)
+            if p.get("type") == "number":
+                base.append(pn + "=0")
+            else:
+                base.append(pn + '=""')
+        return ", ".join(base) + ", **kw"
+
+    def env_lines(params) -> str:
+        rows = []
+        for p in (params or []):
+            pn = _studio_slug(p.get("name") or "", 24)
+            if p.get("type") == "number":
+                rows.append("        " + pn + " = _pnum(" + pn + ")\n"
+                            "        if " + pn + " is None:\n"
+                            "            return ToolResult.error('" + pn
+                            + " must be a number')\n"
+                            '        vals["' + pn + '"] = ' + pn)
+            else:
+                rows.append('        vals["' + pn + '"] = '
+                            + pn + " if " + pn + " is not None else ''")
+        return "\n".join(rows)
+
+    tools_src = []
+    for t in (d.get("tools") or []):
+        tn = _studio_slug(t.get("name") or "", 40)
+        cls = "".join(w[:1].upper() + w[1:] for w in tn.split("_")) or "T"
+        tdesc = esc(t.get("description") or "")
+        kind = t.get("kind")
+        params = t.get("params") or []
+        head = ("class _" + cls + "Tool(Tool):\n"
+                '    name = "' + tn + '"\n'
+                '    description = "' + tdesc + '"\n\n'
+                "    params = (\n"
+                + tpl_params(params) + "\n    )\n\n"
+                "    def run(self, " + run_sig(params) + "):")
+        env = "        vals = {}\n" + env_lines(params)
+        if kind == "formula":
+            expr = esc(t.get("expr") or "")
+            out = esc(t.get("output") or "")
+            body = (env + "\n"
+                    '        ok, result = _safe_eval("' + expr + '", vals)\n'
+                    "        if not ok:\n"
+                    '            return ToolResult.error("Formula failed: " + str(result))\n'
+                    '        vals["result"] = _fmt(result)\n'
+                    '        return ToolResult.text(_render("' + out + '", vals))')
+        elif kind == "http":
+            url = esc(t.get("url") or "")
+            method = "POST" if str(t.get("method") or "GET").upper() == "POST" else "GET"
+            body_tpl = esc(t.get("body") or "")
+            extract = str(t.get("extract") or "").strip()
+            out = esc(t.get("output") or "")
+            lines = [env,
+                     '        url = _render("' + url + '", vals)']
+            if method == "GET":
+                lines.append("        st, j = _http_json(url, timeout=15)")
+            else:
+                lines.append('        payload = _render("' + body_tpl + '", vals)')
+                lines.append("        data = None")
+                lines.append("        try:")
+                lines.append('            data = json.dumps(json.loads(payload)).encode("utf-8")')
+                lines.append("        except (ValueError, TypeError):")
+                lines.append('            data = payload.encode("utf-8")')
+                lines.append("        req = urllib.request.Request(")
+                lines.append('            url, data=data, method="POST",')
+                lines.append('            headers={"Content-Type": "application/json",')
+                lines.append('                     "User-Agent": "TakGroq"})')
+                lines.append("        try:")
+                lines.append("            with urllib.request.urlopen(req, timeout=15) as r:")
+                lines.append("                st = r.status")
+                lines.append('                raw = r.read(400000).decode("utf-8", "replace")')
+                lines.append("                j = json.loads(raw) if raw else {}")
+                lines.append("        except urllib.error.HTTPError as ex:")
+                lines.append("            st, j = ex.code, {}")
+                lines.append("        except Exception as ex:  # noqa: BLE001")
+                lines.append('            return ToolResult.error("Request failed: " + str(ex))')
+            lines.append("        if st != 200:")
+            lines.append('            return ToolResult.error("Service returned HTTP " + str(st))')
+            if extract:
+                lines.append('        val = _extract(j, "' + extract + '")')
+                lines.append("        if val is None:")
+                lines.append('            return ToolResult.error("No value at '
+                              + extract + ' in the response")')
+                lines.append('        vals["result"] = _fmt(val)')
+            else:
+                lines.append('        vals["result"] = json.dumps(j)[:1500]')
+            lines.append('        return ToolResult.text(_render("' + out + '", vals))')
+            body = "\n".join(lines)
+        elif kind == "choice":
+            opts = ", ".join('"' + esc(o) + '"' for o in (t.get("options") or [])[:50])
+            body = "        return ToolResult.text(_rnd.choice((" + opts + ",)))"
+        else:                                    # template
+            text = esc_block(t.get("text") or "")
+            body = (env + "\n"
+                    '        return ToolResult.text(_render("' + text + '", vals))')
+        tools_src.append(head + "\n" + body)
+
+    tools_list = ", ".join("_" + "".join(w[:1].upper() + w[1:] for w in
+                                         _studio_slug(t.get("name") or "", 40)
+                                         .split("_")) + "Tool()"
+                           for t in (d.get("tools") or []))
+
+    q = chr(34)
+    src = (
+        '"""' + name + " — created with the TakGroq Plugin Studio.\n"
+        "\n"
+        "Edit visually: Settings → Plugins → (this plugin) → Edit.\n"
+        "Or edit this file directly — STUDIO_DEF is only the form state.\n"
+        "The framework injects Tool/ToolParam/ToolResult, _safe_eval,\n"
+        "_http_json, _pnum, _rnd, json, urllib and more — no imports.\n"
+        '"""\n'
+        "STUDIO_DEF = " + json.dumps(d, ensure_ascii=False, indent=4) + "\n"
+        "\n"
+        "\n"
+        "def _render(tpl, env):\n"
+        '    """Replace {{name}} placeholders with values."""\n'
+        "    for k, v in env.items():\n"
+        '        tpl = tpl.replace("{{" + k + "}}", str(v))\n'
+        "    return tpl\n"
+        "\n"
+        "\n"
+        "def _fmt(v):\n"
+        '    """Compact number formatting for results."""\n'
+        "    if isinstance(v, bool):\n"
+        '        return "yes" if v else "no"\n'
+        "    if isinstance(v, float) and v.is_integer() and abs(v) < 1e15:\n"
+        "        return str(int(v))\n"
+        "    if isinstance(v, (int, float)):\n"
+        '        s = format(v, ",.4f").rstrip("0").rstrip(".")\n'
+        "        return s\n"
+        "    return str(v)\n"
+        "\n"
+        "\n"
+        "def _extract(obj, path):\n"
+        '    """Dotted path into JSON, e.g. main.temp or list.0.name."""\n'
+        "    cur = obj\n"
+        '    for part in str(path or "").split("."):\n'
+        '        if part == "":\n'
+        "            continue\n"
+        "        if isinstance(cur, list):\n"
+        "            try:\n"
+        "                cur = cur[int(part)]\n"
+        "                continue\n"
+        "            except (ValueError, IndexError):\n"
+        "                return None\n"
+        "        if isinstance(cur, dict):\n"
+        "            cur = cur.get(part)\n"
+        "        else:\n"
+        "            return None\n"
+        "    return cur\n"
+        "\n"
+        "\n"
+        + "\n\n".join(tools_src) + "\n\n"
+        "class _StudioPlugin(Plugin):\n"
+        '    id = "' + pid + '"\n'
+        '    name = "' + esc(name) + '"\n'
+        "    icon = ft.Icons." + icon + "\n"
+        '    description = "' + esc(desc) + '"\n'
+        '    version = "1.0.0"\n'
+        "    default_on = True\n"
+        "\n"
+        "    def tools(self):\n"
+        "        return [" + tools_list + "]\n"
+        "\n"
+        "\n"
+        "PLUGIN = _StudioPlugin()\n")
+    return src
+
+
+def _studio_exec(src: str, modname: str = "studio_module"):
+    """Compile plugin source in an isolated module with the injected API.
+    Returns (PLUGIN or None, error string)."""
+    import types as _types
+    mod = _types.ModuleType(modname)
+    for api in STUDIO_INJECT:
+        setattr(mod, api, globals()[api])
+    try:
+        exec(compile(src, modname + ".py", "exec"), mod.__dict__)
+    except Exception as ex:  # noqa: BLE001
+        return None, type(ex).__name__ + ": " + str(ex)
+    plug = getattr(mod, "PLUGIN", None)
+    if isinstance(plug, Plugin) and plug.id:
+        return plug, ""
+    return None, "The file has no PLUGIN instance."
+
+
+def _studio_read_file(app, pid: str):
+    """(src, definition_or_None, error) for an installed user plugin."""
+    f = app.store.dir / "plugins" / (pid + ".py")
+    try:
+        src = f.read_text("utf-8")
+    except OSError:
+        return "", None, "No plugin file for '" + pid + "'."
+    plug, err = _studio_exec(src, "tak_studio_read_" + pid)
+    if plug is None:
+        return src, None, err
+    d = getattr(plug, "STUDIO_DEF", None)
+    return src, (d if isinstance(d, dict) and d.get("studio") else None), ""
+
+
+def _studio_test_tool(app, d: dict, tool_name: str, args: dict):
+    """Dry-run one tool of a (possibly unsaved) definition."""
+    src = _studio_generate_code(d)
+    plug, err = _studio_exec(src, "tak_studio_test")
+    if plug is None:
+        return ToolResult.error("Code didn't compile: " + err)
+    for t in plug.tools():
+        if t.name == tool_name:
+            call = {}
+            for p in t.params:
+                if p.name in args:
+                    v = args[p.name]
+                    call[p.name] = (bool(v) if p.type == "boolean"
+                                    else _pnum(v) if p.type == "number"
+                                    else str(v))
+            for p in t.params:
+                if p.required and str(call.get(p.name, "")).strip() == "":
+                    return ToolResult.error("Give a value for '" + p.name + "'.")
+            try:
+                return t.run(ToolContext(app=app, ws_root=app.store.dir))
+            except Exception as ex:  # noqa: BLE001
+                return ToolResult.error(type(ex).__name__ + ": " + str(ex))
+    return ToolResult.error("No tool named '" + tool_name + "'.")
+
+
+# ---------------------------------------------------------------- app shell
 class TakApp:
     def __init__(self, page: ft.Page):
         self.page = page
@@ -10532,7 +10984,11 @@ class TakApp:
         self.store.prefs = self.store.load_prefs()
         self.prefs = self.store.prefs
         self.models_cache: list[tuple[str, str]] = list(FALLBACK_MODELS)
-        self.view: str = "onboarding"      # onboarding | chats | chat | settings | search
+        self.view: str = "onboarding"      # onboarding | chats | chat | settings | search | studio
+        self.studio_def: Optional[dict] = None   # v1.9: form state
+        self.studio_pid: Optional[str] = None    # plugin file being edited
+        self.studio_mode: str = "form"           # form | code
+        self.studio_code: str = ""
         self.current_folder: str = ""      # "" = All chats (folder filter)
         self.current_chat_id: Optional[str] = None
         self.chat_screen: Optional[ChatScreen] = None
@@ -10577,7 +11033,8 @@ class TakApp:
 
     def _on_resize(self, e) -> None:
         """Viewport crossed the wide-column threshold → relayout."""
-        if self.view in ("chats", "chat", "settings", "schedules", "search"):
+        if self.view in ("chats", "chat", "settings", "schedules",
+                        "search", "studio"):
             try:
                 self._render()
             except Exception:  # noqa: BLE001
@@ -10753,6 +11210,138 @@ class TakApp:
     def open_settings(self) -> None:
         self.view = "settings"
         self._render()
+
+    # ------------------------------------------------------ v1.9 plugin studio
+    def open_studio(self, pid: Optional[str] = None) -> None:
+        """Open the Plugin Studio: new definition, existing studio
+        definition (form mode) or raw file (code mode)."""
+        src, d, err = "", _studio_def_new(), ""
+        code_mode = False
+        if pid:
+            src, d, err = _studio_read_file(self, pid)
+            if d is None:
+                code_mode = True
+                if not src:
+                    toast(self.page, err or "Plugin not found", error=True)
+                    return
+        self.studio_def = d
+        self.studio_pid = pid
+        self.studio_mode = "code" if code_mode else "form"
+        self.studio_code = src if code_mode else ""
+        self.view = "studio"
+        self._render()
+
+    def studio_save_form(self) -> None:
+        """Validate -> generate -> write -> reload; toast the outcome."""
+        d = self.studio_def or {}
+        errors = _studio_validate(self, d)
+        if errors:
+            self._studio_show_errors(errors)
+            return
+        src = _studio_generate_code(d)
+        plug, err = _studio_exec(src, "tak_studio_presave")
+        if plug is None:
+            self._studio_show_errors(["Generated code failed to load: " + err])
+            return
+        pid = plug.id
+        pdir = self.store.dir / "plugins"
+        try:
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / (pid + ".py")).write_text(src, "utf-8")
+        except OSError as ex:
+            toast(self.page, "Couldn't save: " + str(ex), error=True)
+            return
+        if self.studio_pid and self.studio_pid != pid:
+            old = pdir / (self.studio_pid + ".py")      # renamed
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            self.plugins.load_external()
+        except Exception:  # noqa: BLE001
+            pass
+        self.plugins.set_enabled(pid, bool(d.get("enabled", True)))
+        self.studio_pid = pid
+        n = len(d.get("tools") or [])
+        toast(self.page, "Installed '" + plug.name + "' (" + str(n)
+              + " tool" + ("s" if n != 1 else "")
+              + ") — try it in a chat")
+        self.view = "settings"
+        self._render()
+
+    def studio_save_code(self, src: str) -> None:
+        plug, err = _studio_exec(src or "", "tak_studio_code")
+        if plug is None:
+            self._studio_show_errors(["Code didn't compile: " + err])
+            return
+        pid = plug.id
+        pdir = self.store.dir / "plugins"
+        try:
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / (pid + ".py")).write_text(src, "utf-8")
+        except OSError as ex:
+            toast(self.page, "Couldn't save: " + str(ex), error=True)
+            return
+        if self.studio_pid and self.studio_pid != pid:
+            old = pdir / (self.studio_pid + ".py")
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            self.plugins.load_external()
+        except Exception:  # noqa: BLE001
+            pass
+        self.studio_pid = pid
+        toast(self.page, "Installed '" + plug.name + "' from code")
+        self.view = "settings"
+        self._render()
+
+    def studio_delete(self) -> None:
+        """Remove this user plugin file (with confirmation)."""
+        pid = self.studio_pid
+        if not pid:
+            return
+        page = self.page
+
+        def _really():
+            f = self.store.dir / "plugins" / (pid + ".py")
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.studio_pid = None
+            self.studio_def = None
+            try:
+                self.plugins.load_external()
+            except Exception:  # noqa: BLE001
+                pass
+            self.view = "settings"
+            self._render()
+            toast(page, "Deleted plugin '" + pid + "'")
+
+        confirm_dialog(page, "Delete '" + pid + "'?",
+                       "The plugin file is removed from this device. "
+                       "Chats that used its tools keep their history.",
+                       on_yes=_really, yes_text="Delete", danger=True)
+
+    def _studio_show_errors(self, errors: list) -> None:
+        page = self.page
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Can't save yet", weight=ft.FontWeight.W_600),
+            content=ft.Container(
+                width=340,
+                content=ft.Column([
+                    ft.Text(e, size=TS_BODY_MD,
+                            color=ft.Colors.ON_SURFACE_VARIANT)
+                    for e in errors[:6]],
+                    spacing=6, tight=True, scroll=ft.ScrollMode.AUTO,
+                    height=min(300, 26 * len(errors[:6]) + 20))),
+            actions=[ft.TextButton("Got it", on_click=lambda e: page.pop_dialog())],
+        )
+        page.show_dialog(dlg)
 
     def open_schedules(self) -> None:
         self.view = "schedules"
@@ -11062,7 +11651,10 @@ class TakApp:
             pass
 
     def back(self) -> None:
-        if self.view == "settings":
+        if self.view == "studio":
+            self.view = "settings"
+            self._render()
+        elif self.view == "settings":
             self.view = "chats" if self.current_chat_id is None else "chat"
             self._render()
         elif self.view == "search":
@@ -11478,6 +12070,8 @@ class TakApp:
             self.page.add(self._wrap_wide(build_settings_page(self)))
         elif self.view == "schedules":
             self.page.add(self._wrap_wide(build_schedules_page(self)))
+        elif self.view == "studio" and self.studio_def is not None:
+            self.page.add(self._wrap_wide(build_studio_page(self)))
         elif self.view == "search":
             self.page.add(self._wrap_wide(build_search_page(self)))
         elif self.view == "chat" and self.chat_screen is not None:
