@@ -11012,8 +11012,8 @@ def _studio_tool_new(name: str = "my_tool", kind: str = "formula") -> dict:
 
 
 def _studio_def_new() -> dict:
-    return {"id": "", "name": "", "icon": "EXTENSION", "description": "",
-            "enabled": True,
+    return {"studio": 1, "id": "", "name": "", "icon": "EXTENSION",
+            "description": "", "enabled": True,
             "tools": [_studio_tool_new()]}
 
 
