@@ -5523,6 +5523,444 @@ class LoremPlugin(Plugin):
         return [_LoremIpsum()]
 
 
+# ================================================= v1.8 · text, money, health, local
+# --------------------------------------------------------------- diff plugin
+class _TextDiff(Tool):
+    name = "text_diff"
+    description = ("Line-by-line unified diff of two texts (additions, "
+                   "deletions, changes) — for spotting what changed "
+                   "between versions.")
+    params = (ToolParam("old_text", "string", "Original"),
+              ToolParam("new_text", "string", "Changed version"))
+
+    def run(self, ctx, old_text="", new_text="", **kw):
+        import difflib as _dl
+        a = str(old_text or "").splitlines()
+        b = str(new_text or "").splitlines()
+        if a == b:
+            return ToolResult.text("The texts are identical.",
+                                   changes=0)
+        diff = list(_dl.unified_diff(a, b, lineterm="", n=1))
+        changes = sum(1 for l in diff
+                      if l.startswith(("+", "-")) and not l.startswith(("+++", "---")))
+        if len(diff) > 60:
+            diff = diff[:60] + [f"… ({len(diff) - 60} more diff lines)"]
+        return ToolResult.text("\n".join(diff), changes=changes)
+
+
+class DiffPlugin(Plugin):
+    id = "diff"
+    name = "Text diff"
+    icon = ft.Icons.DIFFERENCE
+    description = "Unified diff between two texts — see exactly what changed."
+    version = "1.0.0"
+
+    def tools(self):
+        return [_TextDiff()]
+
+
+# ------------------------------------------------------------ analysis plugin
+_STOPWORDS = {"the", "a", "an", "and", "or", "but", "of", "to", "in", "on",
+              "for", "with", "at", "by", "from", "is", "was", "are", "were",
+              "be", "been", "being", "it", "its", "this", "that", "these",
+              "those", "as", "not", "no", "do", "does", "did", "have", "has",
+              "had", "i", "you", "he", "she", "we", "they", "them", "his",
+              "her", "their", "my", "your", "so", "if", "then", "than",
+              "too", "very", "can", "will", "just", "about", "there", "what",
+              "which", "who", "when", "how", "all", "any", "each"}
+
+
+class _TextSimilar(Tool):
+    name = "text_similarity"
+    description = "Similarity of two texts as a 0-100% ratio (difflib)."
+    params = (ToolParam("text_a", "string", "First text"),
+              ToolParam("text_b", "string", "Second text"))
+
+    def run(self, ctx, text_a="", text_b="", **kw):
+        import difflib as _dl
+        ratio = _dl.SequenceMatcher(
+            None, str(text_a or ""), str(text_b or "")).ratio()
+        pct = round(ratio * 100)
+        verdict = ("near-duplicate" if pct >= 90 else
+                   "similar" if pct >= 60 else
+                   "loose match" if pct >= 30 else "different")
+        return ToolResult.text(f"{pct}% similar — {verdict}.", similarity=pct)
+
+
+class _WordFreq(Tool):
+    name = "word_frequency"
+    description = ("Most frequent words in a text (stopwords removed) — "
+                   "keyword extraction for writers.")
+    params = (ToolParam("text", "string", "Text to analyze"),
+              ToolParam("top", "number", "How many words (default 10)",
+                        required=False))
+
+    def run(self, ctx, text="", top=10, **kw):
+        try:
+            n = max(1, min(30, int(top)))
+        except (TypeError, ValueError):
+            n = 10
+        words = re.findall(r"[a-zA-Z\u00c0-\u024f]+", str(text or "").lower())
+        counts = {}
+        for w in words:
+            if len(w) < 3 or w in _STOPWORDS:
+                continue
+            counts[w] = counts.get(w, 0) + 1
+        if not counts:
+            return ToolResult.error("No countable words in that text.")
+        rows = [f"{w} × {c}" for w, c in
+                sorted(counts.items(), key=lambda kv: -kv[1])[:n]]
+        return ToolResult.text("\n".join(rows))
+
+
+class AnalysisPlugin(Plugin):
+    id = "analysis"
+    name = "Text analysis"
+    icon = ft.Icons.QUERY_STATS
+    description = ("Text similarity (plagiarism-style ratio) and keyword "
+                   "extraction by word frequency.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_TextSimilar(), _WordFreq()]
+
+
+# ------------------------------------------------------------- finance plugin
+class _LoanPayment(Tool):
+    name = "loan_payment"
+    description = ("Monthly payment, total cost and interest for a loan: "
+                   "amount, annual rate % and years.")
+    params = (ToolParam("principal", "string", "Loan amount, e.g. 250000"),
+              ToolParam("annual_rate_pct", "string", "Interest rate, e.g. 12.5"),
+              ToolParam("years", "string", "Term in years, e.g. 15"))
+
+    def run(self, ctx, principal="", annual_rate_pct="", years="", **kw):
+        p = _pnum(principal)
+        r = _pnum(annual_rate_pct)
+        y = _pnum(years)
+        if None in (p, r, y) or p <= 0 or r < 0 or y <= 0:
+            return ToolResult.error("Give principal > 0, rate % and years.")
+        n = int(round(y * 12))
+        i = r / 100 / 12
+        if i == 0:
+            pay = p / n
+        else:
+            pay = p * i / (1 - (1 + i) ** -n)
+        total = pay * n
+        return ToolResult.text(
+            f"Monthly payment: {pay:,.2f}\n"
+            f"Total paid: {total:,.2f} (interest {total - p:,.2f}) over "
+            f"{n} months", monthly=round(pay, 2))
+
+
+class _Compound(Tool):
+    name = "compound_interest"
+    description = ("Future value with compound interest: principal, "
+                   "annual rate %, years (and optional monthly deposit).")
+    params = (ToolParam("principal", "string", "Starting amount"),
+              ToolParam("annual_rate_pct", "string", "Rate, e.g. 20"),
+              ToolParam("years", "string", "Years"),
+              ToolParam("monthly_deposit", "string", "Added monthly",
+                        required=False))
+
+    def run(self, ctx, principal="", annual_rate_pct="", years="",
+            monthly_deposit="0", **kw):
+        p = _pnum(principal)
+        r = _pnum(annual_rate_pct)
+        y = _pnum(years)
+        m = _pnum(monthly_deposit, 0.0)
+        if None in (p, r, y, m) or p < 0 or r < 0 or y <= 0 or m < 0:
+            return ToolResult.error("Give principal, rate %, years (all "
+                                    "positive).")
+        i = r / 100 / 12
+        n = int(round(y * 12))
+        fv = p * (1 + i) ** n
+        if m > 0:
+            fv += m * (((1 + i) ** n - 1) / i if i else n)
+        return ToolResult.text(
+            f"{p:,.0f} at {r:g}% for {y:g}y"
+            + (f" + {m:,.0f}/mo" if m else "")
+            + f" → {fv:,.2f}", future_value=round(fv, 2))
+
+
+class _SavingsGoal(Tool):
+    name = "savings_goal"
+    description = ("Monthly saving needed to reach a target by a date: "
+                   "target amount, years, and expected annual return %.")
+    params = (ToolParam("target", "string", "Amount to reach"),
+              ToolParam("years", "string", "Years to save"),
+              ToolParam("annual_rate_pct", "string",
+                        "Expected return % (default 0)", required=False))
+
+    def run(self, ctx, target="", years="", annual_rate_pct="0", **kw):
+        t = _pnum(target)
+        y = _pnum(years)
+        r = _pnum(annual_rate_pct, 0.0)
+        if None in (t, y) or t <= 0 or y <= 0 or r is None:
+            return ToolResult.error("Give target and years.")
+        i = r / 100 / 12
+        n = int(round(y * 12))
+        if i == 0:
+            m = t / n
+        else:
+            m = t * i / ((1 + i) ** n - 1)
+        return ToolResult.text(
+            f"Save {m:,.2f} monthly for {y:g} years to reach {t:,.0f}"
+            + (f" (at {r:g}% return)" if r else " (no return)"),
+            monthly=round(m, 2))
+
+
+class FinancePlugin(Plugin):
+    id = "finance"
+    name = "Finance calculators"
+    icon = ft.Icons.SAVINGS
+    description = ("Loan payments, compound interest and savings-goal "
+                   "planning.")
+    default_on = False
+    version = "1.0.0"
+
+    def tools(self):
+        return [_LoanPayment(), _Compound(), _SavingsGoal()]
+
+
+# ------------------------------------------------------------ shopping plugin
+class _PriceCompare(Tool):
+    name = "price_compare"
+    description = ("Compare two products by unit price: price and "
+                   "quantity for each (any unit: liters, kg, pieces…).")
+    params = (ToolParam("a_price", "string", "Product A price"),
+              ToolParam("a_qty", "string", "Product A amount, e.g. 1.5"),
+              ToolParam("b_price", "string", "Product B price"),
+              ToolParam("b_qty", "string", "Product B amount"),
+              ToolParam("unit", "string", "Unit label (e.g. L)",
+                        required=False))
+
+    def run(self, ctx, a_price="", a_qty="", b_price="", b_qty="", unit="unit", **kw):
+        ap, aq, bp, bq = (_pnum(a_price), _pnum(a_qty),
+                          _pnum(b_price), _pnum(b_qty))
+        if None in (ap, aq, bp, bq) or min(ap, aq, bp, bq) <= 0:
+            return ToolResult.error("All four numbers must be positive.")
+        pa, pb = ap / aq, bp / bq
+        best = "A" if pa <= pb else "B"
+        saving = abs(pa - pb)
+        return ToolResult.text(
+            f"A: {pa:,.2f} per {unit} · B: {pb:,.2f} per {unit}\n"
+            f"Better deal: {best} (saves {saving:,.2f} per {unit})",
+            best=best)
+
+
+class _TipSplit(Tool):
+    name = "tip_split"
+    description = ("Split a bill with tip: total, tip % and number of "
+                   "people.")
+    params = (ToolParam("bill", "string", "Bill total"),
+              ToolParam("tip_pct", "string", "Tip % (default 10)",
+                        required=False),
+              ToolParam("people", "string", "People splitting (default 1)",
+                        required=False))
+
+    def run(self, ctx, bill="", tip_pct="10", people="1", **kw):
+        b = _pnum(bill)
+        t = _pnum(tip_pct, 10.0)
+        n = _pnum(people, 1.0)
+        if b is None or b <= 0 or t is None or t < 0 or n is None or n < 1:
+            return ToolResult.error("Give bill > 0, tip % ≥ 0, people ≥ 1.")
+        tip = b * t / 100
+        total = b + tip
+        per = total / int(n)
+        return ToolResult.text(
+            f"Bill {b:,.2f} + {t:g}% tip ({tip:,.2f}) = {total:,.2f}\n"
+            f"Each of {int(n)} pays {per:,.2f}",
+            per_person=round(per, 2))
+
+
+class _Discount(Tool):
+    name = "discount_calc"
+    description = ("Sale price and saved amount: original price, discount "
+                   "%, optional extra stacked discount %.")
+    params = (ToolParam("price", "string", "Original price"),
+              ToolParam("discount_pct", "string", "Discount %, e.g. 25"),
+              ToolParam("extra_pct", "string", "Additional % off (optional)",
+                        required=False))
+
+    def run(self, ctx, price="", discount_pct="", extra_pct="0", **kw):
+        p = _pnum(price)
+        d = _pnum(discount_pct)
+        e = _pnum(extra_pct, 0.0)
+        if None in (p, d, e) or p <= 0 or not 0 <= d <= 100 or not 0 <= e <= 100:
+            return ToolResult.error("Price > 0 and discounts 0-100%.")
+        after = p * (1 - d / 100) * (1 - e / 100)
+        return ToolResult.text(
+            f"{p:,.2f} with {d:g}%"
+            + (f" + {e:g}%" if e else "")
+            + f" off → {after:,.2f} (you save {p - after:,.2f})",
+            final=round(after, 2))
+
+
+class ShoppingPlugin(Plugin):
+    id = "shopping"
+    name = "Shopping helpers"
+    icon = ft.Icons.SHOPPING_CART
+    description = ("Unit-price comparison (best deal), bill+tip splitting "
+                   "and discount calculations.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_PriceCompare(), _TipSplit(), _Discount()]
+
+
+# -------------------------------------------------------------- health plugin
+class _Bmi(Tool):
+    name = "bmi"
+    description = ("BMI from weight (kg) and height (cm), with the WHO "
+                   "category and healthy-weight range.")
+    params = (ToolParam("weight_kg", "string", "Weight in kg, e.g. 72"),
+              ToolParam("height_cm", "string", "Height in cm, e.g. 175"))
+
+    def run(self, ctx, weight_kg="", height_cm="", **kw):
+        w, h = _pnum(weight_kg), _pnum(height_cm)
+        if None in (w, h) or w <= 0 or not 50 <= h <= 250:
+            return ToolResult.error("Give weight kg and height cm "
+                                    "(50-250).")
+        bmi = w / (h / 100) ** 2
+        cat = ("underweight" if bmi < 18.5 else
+               "normal" if bmi < 25 else
+               "overweight" if bmi < 30 else "obese")
+        lo, hi = 18.5 * (h / 100) ** 2, 24.9 * (h / 100) ** 2
+        return ToolResult.text(
+            f"BMI: {bmi:.1f} ({cat})\n"
+            f"Healthy weight for {h:g} cm: {lo:.0f}-{hi:.0f} kg",
+            bmi=round(bmi, 1))
+
+
+class _Bmr(Tool):
+    name = "bmr_calories"
+    description = ("Daily calorie needs (Mifflin-St Jeor): weight kg, "
+                   "height cm, age, sex, activity level.")
+    params = (ToolParam("weight_kg", "string", "Weight kg"),
+              ToolParam("height_cm", "string", "Height cm"),
+              ToolParam("age", "string", "Age in years"),
+              ToolParam("sex", "string", "male | female"),
+              ToolParam("activity", "string",
+                        "sedentary | light | moderate | active | very",
+                        required=False))
+
+    def run(self, ctx, weight_kg="", height_cm="", age="", sex="",
+            activity="sedentary", **kw):
+        w, h, a = _pnum(weight_kg), _pnum(height_cm), _pnum(age)
+        if None in (w, h, a) or w <= 0 or not 50 <= h <= 250 or not 10 <= a <= 100:
+            return ToolResult.error("Give weight kg, height cm, age.")
+        sx = str(sex or "").strip().lower()
+        if sx not in ("male", "female", "m", "f"):
+            return ToolResult.error("sex must be male or female.")
+        female = sx in ("female", "f")
+        bmr = (10 * w + 6.25 * h - 5 * a) + (5 if not female else -161)
+        act = str(activity or "sedentary").strip().lower()
+        factors = {"sedentary": 1.2, "light": 1.375, "moderate": 1.55,
+                   "active": 1.725, "very": 1.9, "very_active": 1.9}
+        f = factors.get(act, 1.2)
+        tdee = bmr * f
+        return ToolResult.text(
+            f"BMR: {bmr:,.0f} kcal · daily needs ({activity or 'sedentary'}): "
+            f"{tdee:,.0f} kcal\nTo lose ~0.5 kg/week: {tdee - 500:,.0f} kcal",
+            tdee=round(tdee))
+
+
+class _Water(Tool):
+    name = "water_intake"
+    description = "Daily water intake recommendation from body weight."
+    params = (ToolParam("weight_kg", "string", "Weight in kg"),)
+
+    def run(self, ctx, weight_kg="", **kw):
+        w = _pnum(weight_kg)
+        if w is None or w <= 0 or w > 400:
+            return ToolResult.error("Give a realistic weight in kg.")
+        liters = w * 0.033
+        return ToolResult.text(
+            f"~{liters:.1f} L per day ({liters * 1000 / 250:.0f} glasses "
+            f"of 250 ml) for {w:g} kg", liters=round(liters, 1))
+
+
+class HealthPlugin(Plugin):
+    id = "health"
+    name = "Health calculators"
+    icon = ft.Icons.FAVORITE
+    description = ("BMI (with healthy range), daily calorie needs "
+                   "(Mifflin-St Jeor) and water intake.")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_Bmi(), _Bmr(), _Water()]
+
+
+# ----------------------------------------------------------- chatsearch plugin
+class _ChatSearch(Tool):
+    name = "search_all_chats"
+    description = ("Search YOUR OWN chat history across every past "
+                   "conversation: finds matching messages with chat, date "
+                   "and snippet.")
+    params = (ToolParam("query", "string", "Words to find"),
+              ToolParam("limit", "string", "Max results (default 8)",
+                        required=False))
+
+    def run(self, ctx, query="", limit="8", **kw):
+        q = str(query or "").strip().lower()
+        if len(q) < 2:
+            return ToolResult.error("Give at least 2 characters.")
+        try:
+            n = max(1, min(20, int(limit)))
+        except (TypeError, ValueError):
+            n = 8
+        store = getattr(ctx.app, "store", None)
+        if store is None:
+            return ToolResult.error("Chat storage unavailable.")
+        results = []
+        try:
+            chats = store.list_chats()
+        except Exception:  # noqa: BLE001
+            return ToolResult.error("Couldn't read the chat list.")
+        for chat in chats:
+            try:
+                for msg in (chat.messages or []):
+                    text = str(getattr(msg, "content", "") or "")
+                    if q in text.lower():
+                        snippet = text.strip().replace("\n", " ")
+                        if len(snippet) > 90:
+                            pos = snippet.lower().find(q)
+                            start = max(0, pos - 40)
+                            snippet = "…" + snippet[start:start + 90] + "…"
+                        ts = getattr(msg, "created", 0)
+                        when = ""
+                        if ts:
+                            when = _dt.datetime.fromtimestamp(
+                                float(ts)).strftime("%Y-%m-%d")
+                        results.append(f"{chat.title} ({when}): {snippet}")
+                        break           # first hit per chat
+            except Exception:  # noqa: BLE001
+                continue
+            if len(results) >= n:
+                break
+        if not results:
+            return ToolResult.text(f"Nothing found for '{query}' in your "
+                                   "chats.")
+        return ToolResult.text(
+            f"{len(results)} chat(s) matched '\n'{query}':\n"
+            + "\n".join(results[:n]))
+
+
+class ChatsearchPlugin(Plugin):
+    id = "chatsearch"
+    name = "Search chat history"
+    icon = ft.Icons.MANAGE_SEARCH
+    description = ("Search across ALL your past conversations on this "
+                   "device (private, local).")
+    version = "1.0.0"
+
+    def tools(self):
+        return [_ChatSearch()]
+
+
 # --------------------------------------------------------------- github plugin
 GH_API = "https://api.github.com"
 
