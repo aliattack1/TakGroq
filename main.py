@@ -11181,6 +11181,13 @@ def _studio_generate_code(d: dict) -> str:
         """Like esc but keeps newlines as backslash-n (same thing)."""
         return esc(v)
 
+    def esc_json(v) -> str:
+        """Escape for a double-quoted literal but KEEP double quotes
+        (backslash-escaped) — JSON bodies must stay valid JSON."""
+        t = str(v or "").replace(chr(92), chr(92) * 2)
+        t = t.replace(chr(10), chr(92) + "n").replace(chr(13), "")
+        return t.replace(chr(34), chr(92) + chr(34))
+
     def tpl_params(params) -> str:
         rows = []
         for p in (params or []):
@@ -11245,7 +11252,7 @@ def _studio_generate_code(d: dict) -> str:
         elif kind == "http":
             url = esc(t.get("url") or "")
             method = "POST" if str(t.get("method") or "GET").upper() == "POST" else "GET"
-            body_tpl = esc(t.get("body") or "")
+            body_tpl = esc_json(t.get("body") or "")
             extract = str(t.get("extract") or "").strip()
             out = esc(t.get("output") or "")
             lines = [env,
