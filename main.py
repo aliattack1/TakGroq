@@ -11211,11 +11211,12 @@ def _studio_generate_code(d: dict) -> str:
                 base.append(pn + '=""')
         return ", ".join(base) + ", **kw"
 
-    def env_lines(params) -> str:
+    def env_lines(params, numeric_all: bool = False) -> str:
         rows = []
+        # formulas need numbers: coerce whatever the model sent
         for p in (params or []):
             pn = _studio_slug(p.get("name") or "", 24)
-            if p.get("type") == "number":
+            if numeric_all or p.get("type") == "number":
                 rows.append("        " + pn + " = _pnum(" + pn + ")\n"
                             "        if " + pn + " is None:\n"
                             "            return ToolResult.error('" + pn
@@ -11239,7 +11240,8 @@ def _studio_generate_code(d: dict) -> str:
                 "    params = (\n"
                 + tpl_params(params) + "\n    )\n\n"
                 "    def run(self, " + run_sig(params) + "):")
-        env = "        vals = {}\n" + env_lines(params)
+        env = ("        vals = {}\n"
+               + env_lines(params, numeric_all=(kind == "formula")))
         if kind == "formula":
             expr = esc(t.get("expr") or "")
             out = esc(t.get("output") or "")
