@@ -7564,7 +7564,7 @@ def _code_card(lang: str, code: str, dark: bool, *,
     if line_numbers:
         lines = code.split("\n")
         pad = len(str(len(lines)))
-        shown = "\n".join(f"{i+1:>{pad}} │ {ln}" for i, ln in enumerate(lines))
+        shown = "\n".join(f"{i+1:>{pad}}  │ {ln}" for i, ln in enumerate(lines))
     if not wrap:
         # scroll mode: break only pathologically long tokens (>60 chars) so
         # the row width stays bounded (same trick the wrapped view uses)
@@ -7796,6 +7796,9 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         icon=ft.Icons.MORE_VERT, icon_size=16,
         icon_color=ft.Colors.ON_SURFACE_VARIANT,
         tooltip="Message actions",
+        # elevated surface: the menu used to blend into the bubbles
+        bgcolor=(ft.Colors.SURFACE_CONTAINER_HIGH if dark
+                 else ft.Colors.SURFACE_CONTAINER_HIGHEST),
         items=menu_items,
     )
 
@@ -7956,6 +7959,7 @@ class ChatScreen:
         self.composer = ft.TextField(
             hint_text="Message TakGroq…",
             multiline=True, min_lines=1, max_lines=5,
+            expand=True,   # keep stop/send buttons ON-screen (v1.11.1)
             border_radius=24, filled=True, shift_enter=True,  # composer pill
             content_padding=ft.Padding.symmetric(horizontal=16, vertical=12),
             on_submit=lambda e: asyncio.ensure_future(self.send()),
@@ -8662,6 +8666,10 @@ class ChatScreen:
                                    if busy else "Message TakGroq…")
         self.send_btn.visible = not busy
         self.stop_btn.visible = busy
+        try:
+            self.page.update()          # swap must be visible RIGHT NOW
+        except Exception:  # noqa: BLE001
+            pass
         if not busy:
             haptic(self.page, "light")   # reply landed
 
@@ -9643,7 +9651,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                     ft.Text("⏰" if False else str(n_sch), size=TS_LABEL_SM,
                             color=ft.Colors.SECONDARY),
                 ], spacing=4),
-                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                padding=ft.Padding.symmetric(horizontal=6, vertical=1),
                 bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
                 border_radius=R_FULL, tooltip="Active scheduled messages",
             )
@@ -9680,7 +9688,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                                 ft.Text(folder_name, size=TS_LABEL_SM,
                                         color=ft.Colors.SECONDARY),
                             ], spacing=4),
-                            padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                            padding=ft.Padding.symmetric(horizontal=6, vertical=1),
                             bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.SECONDARY),
                             border_radius=R_FULL)] if folder_name else []),
                     ], spacing=8),
@@ -9926,6 +9934,7 @@ def build_search_page(app: "TakApp") -> ft.Control:
             "No matches" if query else "Type something to search",
             "Searches chat titles and every message.", dark=dark,
             cta="Clear search" if query else "",
+            cta_icon=ft.Icons.CLOSE,
             on_cta=lambda: (setattr(app, "search_query", ""),
                             setattr(app, "view", "chats"), app._render()))],
             expand=True)
@@ -9933,7 +9942,7 @@ def build_search_page(app: "TakApp") -> ft.Control:
     appbar = ft.AppBar(
         leading=ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back",
                                on_click=lambda e: app.back()),
-        title=ft.Text(f"Search: {query[:30]}", weight=ft.FontWeight.W_600, size=TS_TITLE_MD,
+        title=ft.Text(f"Search: {query}", weight=ft.FontWeight.W_600, size=TS_TITLE_MD,
                       max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
         bgcolor=ft.Colors.SURFACE,
     )
@@ -13426,8 +13435,10 @@ class TakApp:
                 content=ft.Row([
                     ft.Icon(ft.Icons.HOURGLASS_TOP, size=14,
                             color=ft.Colors.SECONDARY),
-                    ft.Text(f"{nq} message{'s' if nq != 1 else ''} queued — sent when the current reply ends",
-                            size=12, color=ft.Colors.ON_SURFACE_VARIANT, expand=True),
+                    ft.Text(f"{nq} queued — sent when this reply ends",
+                            size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                            expand=True),
                     ft.TextButton(content=ft.Text("Clear", size=12),
                                   tooltip="Remove queued messages",
                                   on_click=lambda e: cs._clear_queue()),
@@ -13509,8 +13520,13 @@ class TakApp:
                         border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE))),
                         content=ft.Column([
                             ft.Row(
+                                # BOTH buttons live in the row and swap via
+                                # .visible from _set_busy() — the old
+                                # `stop_btn if streaming else send_btn`
+                                # picked once at build time, so the stop
+                                # button never actually appeared mid-reply
                                 [cs.tpl_btn, cs.jump_btn, cs.composer,
-                                 cs.stop_btn if cs.streaming else cs.send_btn],
+                                 cs.stop_btn, cs.send_btn],
                                 spacing=8),
                             ft.Row([ft.Container(expand=True), cs.counter],
                                    spacing=0),

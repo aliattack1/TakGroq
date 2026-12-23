@@ -559,8 +559,8 @@ def test_code_card_line_numbers_and_wrap():
         if inner is not None:
             collect(inner, depth + 1)
     collect(card_ln)
-    code_text = next(t for t in texts if "1 │" in (t.value or ""))
-    assert "2 │ line2" in code_text.value
+    code_text = next(t for t in texts if "1  │" in (t.value or ""))
+    assert "2  │ line2" in code_text.value
     assert code_text.no_wrap is False
 
     card_scroll = m._code_card("py", code, True, line_numbers=False, wrap=False)
