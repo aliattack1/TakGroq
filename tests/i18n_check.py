@@ -93,6 +93,26 @@ def make_app(page, lang="fa"):
     app.studio_pid = None
     app._widget_last = 0.0
     app.plugins = m.PluginManager(app.store)
+    _regs = ["WorkspacePlugin", "WebPlugin", "GitHubPlugin", "GmailPlugin",
+             "DevicePlugin", "TimePlugin", "MathPlugin", "TextPlugin",
+             "RandomPlugin", "PasswordsPlugin", "ColorPlugin", "NotesPlugin",
+             "TodosPlugin", "RemindersPlugin", "WeatherPlugin", "NewsPlugin",
+             "WikipediaPlugin", "DictionaryPlugin", "TranslatePlugin",
+             "CurrencyPlugin", "CryptoPlugin", "QrPlugin", "GeoPlugin",
+             "HttpPlugin", "ShortenPlugin", "CalendarsPlugin", "EventsPlugin",
+             "HabitsPlugin", "ExpensesPlugin", "SubscriptionsPlugin",
+             "FlashcardsPlugin", "CountryPlugin", "BooksPlugin",
+             "RecipesPlugin", "HolidaysPlugin", "NumbersPlugin", "GpaPlugin",
+             "RegexPlugin", "HashesPlugin", "SubnetPlugin", "NetworkPlugin",
+             "RssPlugin", "LoremPlugin", "DiffPlugin", "AnalysisPlugin",
+             "FinancePlugin", "ShoppingPlugin", "HealthPlugin",
+             "ChatsearchPlugin", "FunPlugin", "MusicPlugin", "SunmoonPlugin",
+             "PrayersPlugin", "WorldPlugin", "BookmarksPlugin"]
+    for _n in _regs:
+        try:
+            app.plugins.register(getattr(m, _n)())
+        except Exception:
+            pass
     try:
         app.plugins.load_external()
     except Exception:
@@ -117,6 +137,14 @@ WHITELIST_WORDS = {
     "app", "android", "ok", "todo", "plugin", "studio", "system", "text",
     "workspace", "github", "gmail", "qr", "rss", "n", "y", "x", "v", "e",
     "test", "k", "orpheus", "tt",
+    "hex", "rgb", "hsl", "wcag", "coingecko", "ecb", "openstreetmap",
+    "mymemory", "uuid", "md5", "sha1", "sha256", "sha512", "ipv4", "cidr",
+    "iana", "rss", "atom", "base64", "png", "qr", "tcp", "dns", "bmi",
+    "itunes", "lorem", "ipsum", "theal", "nager", "date", "mealdb",
+    "google", "account", "security", "step", "verification", "app",
+    "passwords", "open", "library",
+    "md", "mifflin", "st", "jeor", "news", "aladhan", "themealdb",
+    "is", "gd", "ipv", "base", "ls", "sha", "broadcast",
 }
 WORD = __import__("re").compile(r"[A-Za-z]{2,}")
 
@@ -219,8 +247,34 @@ def build_all(lang):
     return results
 
 
+def build_all_empty(lang):
+    """Same screens but with an EMPTY store: exercises every empty state."""
+    page = FakePage()
+    app = make_app(page, lang)
+    results = {}
+    chat = m.Chat(id="c1", title="آزمایش", created=time.time() - 3600,
+                  updated=time.time() - 60, messages=[])
+    app.store.save_chat(chat)
+    builders = {
+        "chats-empty": lambda: m.build_chats_page(app),
+        "schedules-empty": lambda: m.build_schedules_page(app),
+        "search-empty": lambda: m.build_search_page(app),
+        "widgets-empty": lambda: m.build_widgets_page(app),
+    }
+    for name, fn in builders.items():
+        strings = []
+        try:
+            ctrl = fn()
+            collect_strings(ctrl, strings)
+            results[name] = strings
+        except Exception as ex:
+            results[name] = [("ERROR", f"{type(ex).__name__}: {ex}")]
+    return results
+
+
 def main():
     fa = build_all("fa")
+    fa.update(build_all_empty("fa"))
     total_bad = 0
     for name, strings in fa.items():
         errs = [s for k, s in strings if k == "ERROR"]

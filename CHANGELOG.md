@@ -1,3 +1,22 @@
+## v1.12.1 — Persian polish (۳۰ round UI/UX QA)
+
+Thirty QA cycles over the Persian UI, each finding fixed and verified:
+- English replies inside a Persian chat now render left-aligned with a
+  trailing-direction anchor (plain text path); markdown replies keep RTL
+  framing — a flet engine limit, documented.
+- All interactive texts translated: 54 toasts/dialogs/confirmations
+  (delete/clear/schedule/import/export), undo labels, "Installed …".
+- All 54 plugin names + descriptions translated (display only — model
+  schemas stay English); settings rows now read e.g. «تحلیل متن · ۲ ابزار».
+- Empty states covered end-to-end: schedules, templates, messages,
+  draft previews — plus a new empty-store pass in the i18n checker.
+- Schedule dialog: «زمان‌بندی پیام» title, local-time hint, action
+  button, scheduled-toast; segments verified RTL (یکبار on the right).
+- Tip banner rewritten as two clean lines (no bidi wrap at "·").
+- "edited"/"queued" bubble labels translated.
+- Persian-digit + Jalali audits (۱۴۰۵/۰۱/۰۱، «۵ دقیقه پیش») and a new
+  automated cycle-audit script; 161 tests + completeness check green.
+
 ## v1.12.0 — full Persian UI (فارسی) + first-run language picker
 
 Persian release for Myket: the app now opens with a language picker

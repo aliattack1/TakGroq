@@ -146,7 +146,7 @@ def test_studio_def_roundtrip():
     app = make_app()
     app.studio_def = DEF
     app.studio_save_form()
-    assert any("Installed 'Study pack'" in t for t in app.page.toasts)
+    assert any("Installed Study pack (3 tools)" in t for t in app.page.toasts)
     f = app.store.dir / "plugins" / "study_pack.py"
     assert f.is_file()
     src, d2, err = m._studio_read_file(app, "study_pack")

@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.12.1"
 APP_PACKAGE = "com.takgroq.takgroq"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -331,6 +331,13 @@ I18N_FA: dict = {
     "Chat workspace files": "پرونده‌های فضای کاری گفت‌وگو",
     "Workspace files": "پرونده‌های فضای کاری",
     "Allow {name} to run?": "اجازهٔ اجرای {name}؟",
+    "Schedule message": "زمان‌بندی پیام",
+    "Schedule": "زمان‌بندی",
+    "Runs in your local time ({tz})": "بر اساس ساعت محلی شما اجرا می‌شود ({tz})",
+    "Updated ✓ {when}": "به‌روزرسانی شد ✓ {when}",
+    "Scheduled ✓ {when}": "زمان‌بندی شد ✓ {when}",
+    "Installed {name} ({n} tools) — try it in a chat":
+        "نصب شد: {name} ({n} ابزار) — آن را در یک گفت‌وگو امتحان کنید",
     "Allow once": "یک‌بار مجاز", "Always in this chat": "همیشه در این گفت‌وگو",
     "Deny": "رد کردن",
     "Can't save yet": "هنوز نمی‌توان ذخیره کرد",
@@ -390,7 +397,7 @@ I18N_FA: dict = {
     "0 precise · 0.7 balanced · 2.0 creative": "۰ دقیق · ۰٫۷ متعادل · ۲٫۰ خلاق",
     "Choose a model": "انتخاب مدل",
     "Long-press a chat to select · swipe to pin · ⋮ for actions":
-        "برای انتخاب، گفت‌وگو را نگه دارید · برای سنجاق، بکشید · ⋮ برای کنش‌ها",
+        "برای انتخاب، گفت‌وگو را نگه دارید\nبرای سنجاق، بکشید · برای کنش‌ها ⋮",
     "Current model: {cur}": "مدل فعلی: {cur}",
     "Tool {n}": "ابزار {n}",
     "Key set — ends …{tail}": "کلید ثبت شده — پایان …{tail}",
@@ -421,6 +428,69 @@ I18N_FA: dict = {
     "TakGroq chats with Groq's ultra-fast AI models from your phone. Your API key and chats stay on this device; messages go directly to api.groq.com and nowhere else.":
         "تک‌گروک با سریع‌ترین مدل‌های Groq از گوشی شما گفت‌وگو می‌کند. کلید API و گفت‌وگوهایتان روی همین دستگاه می‌مانند؛ پیام‌ها مستقیم به api.groq.com می‌روند و جایی دیگر نمی‌روند.",
     "Chat system prompt": "پیام سیستم این گفت‌وگو",
+    "edited": "ویرایش‌شده", "queued": "در صف",
+    # ---- interactive texts (cycle-9 sweep)
+    "Copied": "کپی شد", "Copy failed": "کپی ناموفق بود",
+    "Audio playback isn't available in this build": "پخش صدا در این نسخه در دسترس نیست",
+    "Add your Groq API key first (Settings)": "اول کلید Groq خود را اضافه کنید (تنظیمات)",
+    "That time is already past — edit the schedule to pick a new one":
+        "آن زمان گذشته است — زمان‌بندی را ویرایش کنید و زمان جدیدی انتخاب کنید",
+    "Scheduled message sent": "پیام زمان‌بندی‌شده ارسال شد",
+    "That chat is busy — try again in a moment": "آن گفت‌وگو مشغول است — کمی بعد دوباره امتحان کنید",
+    "Send failed — see the chat": "ارسال ناموفق بود — گفت‌وگو را ببینید",
+    "System prompt saved": "پیام سیستم ذخیره شد",
+    "Not valid yet: {ex}": "هنوز معتبر نیست: {ex}",
+    "Valid — {name} with {n} tools (code validated)": "معتبر — {name} با {n} ابزار (کد تأیید شد)",
+    "Can't generate code yet: {ex}": "هنوز نمی‌توان کد تولید کرد: {ex}",
+    "Deleted plugin {pid}": "افزونهٔ {pid} حذف شد",
+    "Delete plugin {pid}?": "حذف افزونهٔ {pid}؟",
+    "Delete folder?": "حذف پوشه؟",
+    "\"{name}\" will be deleted. Its {n} chats move back to All chats.":
+        "«{name}» حذف می‌شود. {n} گفت‌وگوی آن به «همهٔ گفت‌وگوها» برمی‌گردند.",
+    "Reset usage counters?": "صفر کردن شمارنده‌های مصرف؟",
+    "The device-local counts are cleared. Groq's server-side limits are unaffected.":
+        "شمارنده‌های محلی این دستگاه صفر می‌شوند. محدودیت‌های سمت سرور Groq تغییر نمی‌کنند.",
+    "Reset": "صفر کردن", "Undo": "بازگردانی", "Template deleted": "قالب حذف شد",
+    "Pick a chat first": "اول یک گفت‌وگو انتخاب کنید",
+    "Write a message first": "اول پیامی بنویسید",
+    "Create a chat first": "اول یک گفت‌وگو بسازید",
+    "Message is empty": "پیام خالی است",
+    "Pick a valid date and time": "تاریخ و ساعت معتبر انتخاب کنید",
+    "Pick a time in the future — schedules run in your local time":
+        "زمانی در آینده انتخاب کنید — زمان‌بندی‌ها به ساعت محلی شما اجرا می‌شوند",
+    "Refreshed": "تازه‌سازی شد",
+    "Copied the plugin source": "کد منبع افزونه کپی شد",
+    "Backup copied to clipboard (picker unavailable)":
+        "پشتیبان در کلیپ‌بورد کپی شد (انتخابگر فایل در دسترس نیست)",
+    "Backup saved: {path}": "پشتیبان ذخیره شد: {path}",
+    "Could not read the backup file: {ex}": "خواندن فایل پشتیبان ناموفق بود: {ex}",
+    "Import failed: {ex}": "وارد کردن ناموفق بود: {ex}",
+    "Export failed: {ex}": "خروجی گرفتن ناموفق بود: {ex}",
+    "Default model: {mid}": "مدل پیش‌فرض: {mid}",
+    "Model for this chat: {mid}": "مدل این گفت‌وگو: {mid}",
+    "TTS failed: {ex}": "تبدیل متن به گفت ناموفق بود: {ex}",
+    "{name} settings saved": "تنظیمات {name} ذخیره شد",
+    "Pinned/unpinned {n} chats": "{n} گفت‌وگو سنجاق/برداشته شد",
+    "Delete {n} chats?": "حذف {n} گفت‌وگو؟",
+    "Deleted {n} chats": "{n} گفت‌وگو حذف شد",
+    "Cleared {n} queued messages": "{n} پیام صف‌شده پاک شد",
+    "Moved to {name}": "به {name} منتقل شد",
+    "Deleted \"{title}\"": "«{title}» حذف شد",
+    "Imported ✓ {c} chats ({m} messages), {f} folders, {s} schedules":
+        "وارد شد ✓ {c} گفت‌وگو ({m} پیام)، {f} پوشه، {s} زمان‌بندی",
+    "Clear messages?": "پاک‌کردن پیام‌ها؟",
+    "No scheduled messages": "هیچ پیام زمان‌بندی‌شده‌ای نیست",
+    "Open a chat → ⋮ → Schedule message…, or send a message while the AI is replying to queue it.":
+        "یک گفت‌وگو باز کنید → ⋮ → زمان‌بندی پیام…، یا حین تولید پاسخ، پیامی بفرستید تا در صف قرار گیرد.",
+    "No templates yet": "هنوز قالبی نیست",
+    "No messages yet": "هنوز پیامی نیست",
+    "{n} tools": "{n} ابزار",
+    "v{v} · {a}": "نسخهٔ {v} · {a}",
+    "Allow {name} to run?": "اجازهٔ اجرای {name}؟",
+    "Draft: {x}": "پیش‌نویس: {x}",
+    "Clear search": "پاک‌کردن جست‌وجو",
+    "All messages in this chat are removed (the chat itself stays).":
+        "همهٔ پیام‌های این گفت‌وگو حذف می‌شوند (خود گفت‌وگو می‌ماند).",
     "Every {n} days": "هر {n} روز",
     "Retry with edits…": "ویرایش و تلاش دوباره…",
     "Save as template": "ذخیره به‌عنوان قالب",
@@ -7624,9 +7694,9 @@ async def copy_text(page: ft.Page, text: str) -> None:
             pass
     try:
         await clip.set(text)
-        toast(page, "Copied")
+        toast(page, _t("Copied"))
     except Exception:  # noqa: BLE001
-        toast(page, "Copy failed", error=True)
+        toast(page, _t("Copy failed"), error=True)
 
 
 # ---------------------------------------------------------------- TTS player
@@ -7636,12 +7706,12 @@ async def speak_text(page: ft.Page, prefs: "Prefs", text: str) -> None:
     WAV bytes directly. One clip at a time; tapping another bubble's
     speaker stops the previous clip. flet-audio missing → friendly error."""
     if not _HAS_FLET_AUDIO:
-        toast(page, "Audio playback isn't available in this build", error=True)
+        toast(page, _t("Audio playback isn't available in this build"), error=True)
         return
     if not getattr(prefs, "tts_enabled", True):
         return
     if not prefs.api_key:
-        toast(page, "Add your Groq API key first (Settings)", error=True)
+        toast(page, _t("Add your Groq API key first (Settings)"), error=True)
         return
     # stop whatever is currently playing
     cur = getattr(page, "_tak_audio", None)
@@ -7664,9 +7734,9 @@ async def speak_text(page: ft.Page, prefs: "Prefs", text: str) -> None:
         if getattr(ex, "kind", "") == "license":
             _license_dialog(page, ex.message)
         else:
-            toast(page, f"TTS failed: {ex.message}", error=True)
+            toast(page, _t("TTS failed: {ex}", ex=ex.message), error=True)
     except Exception as ex:  # noqa: BLE001
-        toast(page, f"TTS failed: {ex}", error=True)
+        toast(page, _t("TTS failed: {ex}", ex=ex), error=True)
 
 
 async def _tts_license_dialog(page: ft.Page, message: str) -> None:
@@ -7766,15 +7836,15 @@ def _empty_state(icon, title: str, hint: str, *, dark: bool,
             content=ft.Icon(icon, size=44,
                             color=ft.Colors.ON_SURFACE),
         ),
-        ft.Text(title, size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
-        ft.Text(hint, size=TS_BODY_MD,
+        ft.Text(_t(title), size=TS_TITLE_LG, weight=ft.FontWeight.W_600),
+        ft.Text(_t(hint), size=TS_BODY_MD,
                 color=ft.Colors.with_opacity(0.85, ft.Colors.ON_SURFACE),
                 text_align=ft.TextAlign.CENTER),
     ]
     if cta:
         kids.append(ft.Container(height=8))
         kids.append(ft.FilledButton(
-            content=ft.Text(cta, weight=ft.FontWeight.W_600),
+            content=ft.Text(_t(cta), weight=ft.FontWeight.W_600),
             icon=cta_icon or ft.Icons.ADD,
             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
             on_click=lambda e: on_cta() if on_cta else None,
@@ -7855,6 +7925,151 @@ def prompt_dialog(page: ft.Page, title: str, *, label: str = "", value: str = ""
 _CODE_FENCE_RE = re.compile(r"```([\w+#.-]*)\n(.*?)```", re.S)
 
 
+
+# ------------------------------------------------- plugin display names
+# v1.12.1: Persian display names/descriptions for the plugin rows and
+# dialogs. Function schemas sent to the model intentionally stay English.
+PLUGIN_FA: dict = {
+    "Workspace files": "پرونده‌های فضای کاری",
+    "Web fetch": "خواندن صفحه وب",
+    "GitHub": "گیت‌هاب",
+    "Gmail": "جیمیل",
+    "Device & app control": "کنترل دستگاه و برنامه",
+    "Time & dates": "زمان و تاریخ",
+    "Calculator & units": "ماشین‌حساب و یکاها",
+    "Text utilities": "ابزارهای متن",
+    "Random & dice": "تصادفی و تاس",
+    "Passwords": "گذرواژه‌ها",
+    "Colors": "رنگ‌ها",
+    "Notes": "یادداشت‌ها",
+    "To-do list": "فهرست کارها",
+    "Reminders": "یادآورها",
+    "Weather": "آب‌وهوا",
+    "News": "اخبار",
+    "Wikipedia": "ویکی‌پدیا",
+    "Dictionary": "فرهنگ لغت",
+    "Translate": "ترجمه",
+    "Currency": "ارز",
+    "Crypto prices": "قیمت ارز دیجیتال",
+    "QR codes": "کدهای QR",
+    "Maps & places": "نقشه و مکان‌ها",
+    "HTTP tester": "آزمونگر HTTP",
+    "URL shortener": "کوتاه‌ساز لینک",
+    "Calendars (Jalali & Hijri)": "تقویم (شمسی و قمری)",
+    "Events countdown": "شمارش معکوس رویدادها",
+    "Habit tracker": "عادت‌ها",
+    "Expenses & budget": "هزینه و بودجه",
+    "Subscriptions": "اشتراک‌ها",
+    "Flashcards": "فلش‌کارت‌ها",
+    "Country facts": "اطلاعات کشورها",
+    "Book search": "جست‌وجوی کتاب",
+    "Recipes": "دستور پخت",
+    "Public holidays": "تعطیلات رسمی",
+    "Numbers & numerals": "اعداد و ارقام",
+    "Grades & GPA": "نمره و معدل",
+    "Regex tester": "آزمونگر عبارت باقاعده",
+    "UUIDs, hashes, tokens": "شناسه، هش و توکن",
+    "Subnet calculator": "ماشین‌حساب ساب‌نت",
+    "IP & network": "IP و شبکه",
+    "RSS reader": "خوانندهٔ RSS",
+    "Lorem ipsum": "متن ساختگی (Lorem)",
+    "Text diff": "تفاوت متن",
+    "Text analysis": "تحلیل متن",
+    "Finance calculators": "ماشین‌حساب مالی",
+    "Shopping helpers": "کمک‌خرید",
+    "Health calculators": "محاسبه‌گرهای سلامت",
+    "Search chat history": "جست‌وجوی تاریخچهٔ گفت‌وگوها",
+    "Fun & games": "سرگرمی و بازی",
+    "Music search": "جست‌وجوی موسیقی",
+    "Sun & moon": "خورشید و ماه",
+    "Prayer times": "اوقات شرعی",
+    "World clock": "ساعت جهانی",
+    "Read-later bookmarks": "نشانک‌های بعداً بخوانید",
+}
+
+PLUGIN_DESC_FA: dict = {
+    "Workspace files": "خواندن، نوشتن، فهرست‌کردن و حذف پرونده‌های متنی در فضای کاری خصوصی هر گفت‌وگو. دستورهای /ls و /read و /write و /rm هم بدون مدل کار می‌کنند.",
+    "Web fetch": "خواندن یک صفحه یا API عمومی برای مدل. فقط خواندنی — بدون کوکی و بدون ورود.",
+    "GitHub": "کار با گیت‌هاب: فهرست/خواندن/نوشتن پرونده‌ها (کامیت)، مدیریت ایشوها و ساخت مخزن. به توکن دسترسی شخصی با دسترسی repo نیاز دارد.",
+    "Gmail": "ارسال ایمیل از حساب جیمیل شما. به آدرس شما به‌علاوهٔ رمز اپ (Google Account ← Security ← 2-Step Verification ← App passwords) نیاز دارد. فقط روی همین دستگاه ذخیره می‌شود.",
+    "Device & app control": "کنش‌های کوچک دستگاه: باز کردن لینک، کپی در کلیپ‌بورد، بنر درون‌برنامه‌ای، لرزش، تغییر پوسته و شروع گفت‌وگوی جدید.",
+    "Time & dates": "ساعت فعلی، تبدیل منطقهٔ زمانی (با نام IANA و اختلاف ساعت)، اختلاف تاریخ‌ها و شمارش معکوس.",
+    "Calculator & units": "محاسبات دقیق (بدون حدس) و تبدیل یکاها: طول، جرم، حجم، داده، سرعت و دما.",
+    "Text utilities": "شمارش واژه، تغییر بزرگی/کوچکی حروف، عملیات خطی (مرتب‌سازی/حذف تکراری)، base64، کدگذاری URL و مرتب‌سازی JSON.",
+    "Random & dice": "تاس، شیر یا خط، اعداد تصادفی، انتخاب از فهرست و به‌هم‌ریختن.",
+    "Passwords": "تولید گذرواژه و عبارت‌رمز قوی؛ تخمین قدرت گذرواژه‌های موجود.",
+    "Colors": "تبدیل hex/rgb/hsl، بررسی کنتراست WCAG و تولید پالت رنگ برای طراحان.",
+    "Notes": "یادداشت‌های ماندگار مشترک بین همهٔ گفت‌وگوها — ذخیره، فهرست، جست‌وجو و حذف.",
+    "To-do list": "آیتم‌های کار ماندگار: افزودن، فهرست، انجام، بازگشایی و پاک‌کردن — مشترک بین همهٔ گفت‌وگوها.",
+    "Reminders": "یادآورهای زمان‌دار که به‌صورت پیام در همین گفت‌وگو می‌رسند — با زمان‌بند برنامه (در حین باز بودن اجرا و هنگام باز شدن جبران می‌شود).",
+    "Weather": "وضعیت فعلی و پیش‌بینی ۲ روزه برای هر شهر.",
+    "News": "جست‌وجوی جدیدترین عناوین هر موضوع (Google News RSS).",
+    "Wikipedia": "جست‌وجو و خواندن خلاصه‌های ویکی‌پدیا.",
+    "Dictionary": "تعریف انگلیسی، آوانگاری، مثال و مترادف‌ها.",
+    "Translate": "ترجمهٔ متن بین حدود ۳۰ زبان (MyMemory رایگان).",
+    "Currency": "تبدیل لحظه‌ای ارز (نرخ‌های مرجع ECB) — دلار، یورو، پوند، یِن، یوان و حدود ۳۰ ارز اصلی.",
+    "Crypto prices": "قیمت لحظه‌ای ارزهای دیجیتال و جدول ۱۰ مورد برتر (CoinGecko).",
+    "QR codes": "ساخت کد QR (ذخیره به‌صورت PNG در فضای کاری گفت‌وگو).",
+    "Maps & places": "یافتن مختصات هر مکان و لینک نقشه (OpenStreetMap).",
+    "HTTP tester": "درخواست خام HTTP به هر نشانی — وضعیت، سرصفحه‌ها و بدنه. GET بی‌خطر است؛ برای بقیهٔ متدها اول اجازه می‌گیرد.",
+    "URL shortener": "تبدیل لینک‌های بلند به لینک کوتاه is.gd.",
+    "Calendars (Jalali & Hijri)": "تبدیل تاریخ میلادی ↔ شمسی (جلالی) ↔ قمری (تقریبی)، تقویم ماهانه و محاسبهٔ سن.",
+    "Events countdown": "رویدادهای ذخیره‌شده (تولد، سفر، ضرب‌الاجل) با روزهای باقی‌ماندهٔ زنده، مشترک بین گفت‌وگوها.",
+    "Habit tracker": "عادت‌های روزانه با ثبت انجام و شمارش پیوستگی — مطالعه، ورزش، زبان، هرچیزی.",
+    "Expenses & budget": "ثبت هزینه‌ها، مجموع ماهانه به تفکیک دسته و بودجهٔ خرج با پیشرفت.",
+    "Subscriptions": "دنبال‌کردن اشتراک‌های تکرارشونده با هزینهٔ معادل ماهانه و تاریخ تمدید.",
+    "Flashcards": "ذخیرهٔ فلش‌کارت و خودآزمایی — پرسش‌ها بدون پاسخ برمی‌گردند و پاسخ‌ها با پاسخ ذخیره‌شده نمره می‌گیرند.",
+    "Country facts": "پایتخت، منطقه، سطح درآمد، مختصات و جمعیت هر کشور (داده‌های باز بانک جهانی).",
+    "Book search": "یافتن کتاب با عنوان یا نویسنده (Open Library، بیش از ۲۰ میلیون عنوان).",
+    "Recipes": "جست‌وجوی غذا و دریافت مواد لازم + مراحل (TheMealDB).",
+    "Public holidays": "تعطیلات رسمی هر کشور/سال با نام محلی (Nager.Date، حدود ۱۱۰ کشور).",
+    "Numbers & numerals": "حقایق اعداد، تبدیل اعداد رومی و تبدیل مبنای ۲ تا ۳۶ (دودویی/شانزده‌ای/هشت‌ای).",
+    "Grades & GPA": "معدل وزنی از نمره‌های حرفی و نمرهٔ لازم در امتحان پایانی برای رسیدن به هدف.",
+    "Regex tester": "آزمون عبارت‌های باقاعده (تطبیق‌ها با موقعیت) و جایگزینی — با نگارش پایتون.",
+    "UUIDs, hashes, tokens": "ساخت UUID، هش متن (md5/sha1/sha256/sha512) و توکن‌های تصادفی امن.",
+    "Subnet calculator": "ریاضیات IPv4 CIDR: بازه‌ها، ماسک، broadcast و تعداد میزبان.",
+    "IP & network": "IP عمومی، جست‌وجوی DNS و بررسی پورت TCP — برای عیب‌یابی شبکه کاربردی.",
+    "RSS reader": "خواندن هر فید RSS/Atom (وبلاگ، پادکست، سایت خبری).",
+    "Lorem ipsum": "تولید جملات و بندهای ساختگی Lorem Ipsum.",
+    "Text diff": "تفاوت یکپارچه بین دو متن — دقیقاً ببین چه چیزی تغییر کرده.",
+    "Text analysis": "شباهت متن (سبک سرقت ادبی) و استخراج کلیدواژه با بسامد واژه.",
+    "Finance calculators": "قسط وام، سود مرکب و برنامه‌ریزی هدف پس‌انداز.",
+    "Shopping helpers": "مقایسهٔ قیمت واحد (ارزان‌ترین گزینه)، تقسیم حساب و انعام و محاسبهٔ تخفیف.",
+    "Health calculators": "BMI (با بازهٔ سالم)، کالری روزانه (Mifflin-St Jeor) و آب لازم بدن.",
+    "Search chat history": "جست‌وجو در همهٔ گفت‌وگوهای گذشتهٔ شما روی همین دستگاه (خصوصی و محلی).",
+    "Fun & games": "جوک، نقل‌قول‌های معروف، پرسش‌های اطلاعات عمومی و توپ جادویی ۸.",
+    "Music search": "یافتن آهنگ‌ها: خواننده، آلبوم و لینک پیش‌نمایش ۳۰ ثانیه‌ای (iTunes).",
+    "Sun & moon": "زمان طلوع و غروب هر مکان و فاز ماه با درصد روشنایی.",
+    "Prayer times": "اوقات روزانهٔ نماز (صبح تا عشا) برای هر شهر (Aladhan).",
+    "World clock": "ساعت فعلی چند شهر به‌طور همزمان — برای هماهنگی تماس‌ها میان منطقه‌های زمانی.",
+    "Read-later bookmarks": "ذخیرهٔ لینک برای بعداً؛ فهرست و حذف در هر زمان.",
+}
+
+
+def p_disp(name: str) -> str:
+    """Plugin display name in the current language."""
+    return PLUGIN_FA.get(name, name) if is_fa() else name
+
+
+def p_disp_desc(name: str, desc: str) -> str:
+    """Plugin display description in the current language."""
+    return PLUGIN_DESC_FA.get(name, desc) if is_fa() else desc
+
+
+def _t_slice(text: str, n: int) -> str:
+    """Ellipsize AFTER translation (the old code sliced the English then
+    showed a mixed line in fa)."""
+    return text[:n] + ("…" if len(text) > n else "")
+
+
+def _content_is_ltr(text: str) -> bool:
+    """True when the text is predominantly Latin (English replies inside a
+    Persian chat should render LTR — like ChatGPT's per-paragraph dir=auto)."""
+    lat = sum(1 for ch in (text or "") if "a" <= ch.lower() <= "z")
+    fa = sum(1 for ch in (text or "") if "\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f")
+    return fa == 0 or lat > fa * 2
+
+
 def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False,
                   font_px: int = FONT_SIZES[DEFAULT_FONT_SIZE],
                   line_numbers: bool = False, wrap_code: bool = True) -> ft.Control:
@@ -7870,6 +8085,14 @@ def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False,
                     color=ft.Colors.ON_SURFACE_VARIANT),
         ], spacing=8)
     content = msg.content if msg.content.strip() else ("▌" if streaming else "")
+    ltr = _content_is_ltr(content)
+    # v1.12.1: plain English replies inside a Persian (RTL) chat render as
+    # left-aligned Text — Markdown can't change base direction per control,
+    # so non-markdown Latin content takes the Text path (align LEFT + LRM).
+    if ltr and is_fa() and not _MD_SYNTAX.search(content):
+        return ft.Text(content + _BIDI_LRM, selectable=True,
+                       text_align=ft.TextAlign.LEFT, size=font_px,
+                       color=ft.Colors.ON_SURFACE if dark else ft.Colors.ON_SURFACE)
     # short plain messages (no code, no newlines, short) measure their
     # intrinsic width so the bubble can hug the text; anything longer uses
     # the expanding Markdown (fit_content=False) that forces wrapping.
@@ -7879,20 +8102,40 @@ def _message_body(msg: "Msg", dark: bool, *, streaming: bool = False,
     for m in _CODE_FENCE_RE.finditer(content):
         before = content[pos:m.start()]
         if before.strip():
-            parts.append(_markdown(before, dark, hug=hug, font_px=font_px))
+            parts.append(_markdown(before, dark, hug=hug, font_px=font_px,
+                                   rtl=(not _content_is_ltr(before))))
         parts.append(_code_card(m.group(1), m.group(2), dark,
                                 line_numbers=line_numbers, wrap=wrap_code))
         pos = m.end()
     tail = content[pos:]
     if tail.strip() or not parts:
-        parts.append(_markdown(tail, dark, hug=hug, font_px=font_px))
+        parts.append(_markdown(tail, dark, hug=hug, font_px=font_px,
+                               rtl=(not _content_is_ltr(tail))))
     return ft.Column(parts, spacing=8) if len(parts) > 1 else parts[0]
 
 
+_BIDI_LRM = "\u200e"   # strong-L mark: anchors trailing neutrals (final period)
+_BIDI_RLM = "\u200f"   # strong-R mark: same for Persian text in an LTR app
+_MD_SYNTAX = __import__("re").compile(r"[*_`\[#|]|```|\n\s*[-+>]\s|\n\s*\d+\.\s")
+
+
+def _bidi_anchor(text: str, rtl: Optional[bool]) -> str:
+    """Markdown can't change base direction per control (tested against the
+    flet engine: per-control rtl is ignored). But a trailing strong mark
+    anchors the final period/paren so it doesn't jump to the line start."""
+    if not text:
+        return text
+    if rtl is False:
+        return text + _BIDI_LRM
+    if rtl is True and not is_fa():
+        return text + _BIDI_RLM     # Persian in an English-mode app
+    return text
+
+
 def _markdown(text: str, dark: bool, *, hug: bool = False,
-              font_px: int = 15) -> ft.Markdown:
+              font_px: int = 15, rtl: Optional[bool] = None) -> ft.Markdown:
     md = ft.Markdown(
-        text, selectable=True,
+        _bidi_anchor(text, rtl), selectable=True,
         extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
         code_theme=_code_theme(dark),
         code_style_sheet=_code_style_sheet(dark),
@@ -8125,7 +8368,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         ))
     if msg.edited:
         chips.append(ft.Container(
-            content=ft.Text("edited", size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
+            content=ft.Text(_t("edited"), size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
             bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.OUTLINE),
             border_radius=R_XS,
@@ -8137,7 +8380,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
             content=ft.Row([
                 ft.Icon(ft.Icons.HOURGLASS_TOP, size=TS_LABEL_SM,
                         color=ft.Colors.ON_SECONDARY_CONTAINER),
-                ft.Text("queued", size=TS_LABEL_SM, color=ft.Colors.ON_SECONDARY_CONTAINER,
+                ft.Text(_t("queued"), size=TS_LABEL_SM, color=ft.Colors.ON_SECONDARY_CONTAINER,
                         weight=ft.FontWeight.W_500),
                 ft.Icon(ft.Icons.CLOSE, size=TS_LABEL_SM,
                         color=ft.Colors.ON_SECONDARY_CONTAINER),
@@ -8150,7 +8393,7 @@ def message_bubble(msg: "Msg", dark: bool, *, streaming: bool = False,
         ))
     elif msg.queued:
         chips.append(ft.Container(
-            content=ft.Text("queued", size=TS_LABEL_SM,
+            content=ft.Text(_t("queued"), size=TS_LABEL_SM,
                             color=ft.Colors.ON_SECONDARY_CONTAINER,
                             weight=ft.FontWeight.W_500),
             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
@@ -8669,7 +8912,7 @@ class ChatScreen:
                 self.store.upsert_template(t)
                 self.open_templates()
 
-            toast_action(page, "Template deleted", "Undo", _undo)
+            toast_action(page, _t("Template deleted"), _t("Undo"), _undo)
 
         rows = []
         for t in templates:
@@ -9289,7 +9532,7 @@ class ChatScreen:
 
         dlg = ft.AlertDialog(
             modal=True,
-            title=ft.Text(f"Allow {plugin.name} to run?", size=18,
+            title=ft.Text(_t("Allow {name} to run?", name=p_disp(plugin.name)), size=18,
                           weight=ft.FontWeight.W_700),
             content=ft.Container(width=320, content=ft.Column([
                 ft.Text(f"{tool.name}", size=TS_BODY_MD,
@@ -9519,8 +9762,8 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
             # re-enabling an expired one-time schedule re-arms it only if
             # its saved time is still in the future; else prompt an edit
             if sch.next_run() <= time.time():
-                toast(page, "That time is already past — edit the schedule "
-                            "to pick a new one", error=True)
+                toast(page, _t("That time is already past — edit the schedule "
+                            "to pick a new one"), error=True)
                 sch.enabled = False
                 app.rebuild_current_view()
                 return
@@ -9541,14 +9784,14 @@ def build_schedules_page(app: "TakApp") -> ft.Control:
         async def _go():
             out = await app.scheduler.run_now(sch)
             if out == "ok":
-                toast(page, "Scheduled message sent"
+                toast(page, _t("Scheduled message sent")
                       + ("" if sch.enabled else " (schedule still paused)"))
             elif out == "nokey":
-                toast(page, "Add your Groq API key first (Settings)", error=True)
+                toast(page, _t("Add your Groq API key first (Settings)"), error=True)
             elif out == "busy":
-                toast(page, "That chat is busy — try again in a moment", error=True)
+                toast(page, _t("That chat is busy — try again in a moment"), error=True)
             else:
-                toast(page, "Send failed — see the chat", error=True)
+                toast(page, _t("Send failed — see the chat"), error=True)
             app.rebuild_current_view()
         asyncio.ensure_future(_go())
 
@@ -9768,7 +10011,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 app.store.save_chat(cc)
         n = len(selection)
         selection.clear()
-        toast(page, f"Pinned/unpinned {n} chat{'s' if n != 1 else ''}")
+        toast(page, _t("Pinned/unpinned {n} chats", n=n))
         app.rebuild_current_view()
 
     def _bulk_delete():
@@ -9778,7 +10021,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             cc = app.store.load_chat(cid)
             if cc:
                 names.append(cc.title or _t("New chat"))
-        confirm_dialog(page, f"Delete {n} chat{'s' if n != 1 else ''}?",
+        confirm_dialog(page, _t("Delete {n} chats?", n=n),
                        "; ".join(names[:6]) + ("…" if len(names) > 6 else ""),
                        on_yes=lambda: _do_bulk_delete())
 
@@ -9796,7 +10039,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 app.store.save_chat(c)
             app.rebuild_current_view()
 
-        toast_action(page, f"Deleted {n} chat{'s' if n != 1 else ''}",
+        toast_action(page, _t("Deleted {n} chats", n=n),
                      "Undo", _undo)
 
     def _bulk_move(fid: str):
@@ -9818,7 +10061,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         app.rebuild_current_view()
 
     def _new_folder():
-        prompt_dialog(page, "New folder", label=_t("Folder name"),
+        prompt_dialog(page, _t("New folder"), label=_t("Folder name"),
                       ok_text="Create", on_ok=lambda name: _do_new_folder(name))
 
     def _do_new_folder(name: str):
@@ -9835,7 +10078,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         n = len(app.store.list_chats(fid))
 
         def _rename():
-            prompt_dialog(page, "Rename folder", label=_t("Folder name"), value=folder.name,
+            prompt_dialog(page, _t("Rename folder"), label=_t("Folder name"), value=folder.name,
                           ok_text="Rename", on_ok=lambda nm: _do_rename(fid, nm))
 
         def _do_rename(f_, nm):
@@ -9843,9 +10086,10 @@ def build_chats_page(app: "TakApp") -> ft.Control:
             app.rebuild_current_view()
 
         def _delete():
-            confirm_dialog(page, "Delete folder?",
-                           f"\"{folder.name}\" will be deleted. Its {n} chat(s) "
-                           "move back to All chats.", yes_text="Delete",
+            confirm_dialog(page, _t("Delete folder?"),
+                           _t("\"{name}\" will be deleted. Its {n} chats "
+                              "move back to All chats.", name=folder.name, n=n),
+                           yes_text=_t("Delete"),
                            on_yes=lambda: _do_delete_folder(fid))
 
         def _do_delete_folder(f_):
@@ -9947,7 +10191,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 full = app.store.load_chat(c.id)
                 if not full:
                     return
-                prompt_dialog(page, "Rename chat", label=_t("Title"), value=full.title,
+                prompt_dialog(page, _t("Rename chat"), label=_t("Title"), value=full.title,
                               on_ok=lambda new: _apply_rename(full, new))
 
             def _apply_rename(cc: "Chat", new: str):
@@ -10005,7 +10249,7 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 cc.folder_id = fid
                 app.store.save_chat(cc)
                 name = _t(app.store.chat_folder_name(fid) if fid else "All chats")
-                toast(page, f"Moved to {name}")
+                toast(page, _t("Moved to {name}", name=name))
                 app.rebuild_current_view()
 
             # this flet version has no nested submenus: list "Move → <folder>"
@@ -10081,8 +10325,8 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                     ft.Row([
                         *([ft.Text(_t("Draft"), size=TS_LABEL_SM, weight=ft.FontWeight.W_600,
                                    color=ft.Colors.SECONDARY)] if draft else []),
-                        ft.Text((f"Draft: {draft}" if draft else
-                                (preview or "No messages yet")),
+                        ft.Text((_t("Draft: {x}", x=draft) if draft else
+                                (preview or _t("No messages yet"))),
                                 size=TS_BODY_SM, italic=bool(draft),
                                 color=(ft.Colors.SECONDARY if draft
                                        else ft.Colors.ON_SURFACE_VARIANT if preview
@@ -10142,7 +10386,8 @@ def build_chats_page(app: "TakApp") -> ft.Control:
                 app.store.save_chat(cc)
                 app.rebuild_current_view()
 
-            toast_action(page, f"Deleted \"{cc.title or 'New chat'}\"", "Undo", _undo)
+            toast_action(page, _t("Deleted \"{title}\"", title=(cc.title or _t("New chat"))),
+                       _t("Undo"), _undo)
 
         return ft.Dismissible(
             content=tile,
@@ -10617,13 +10862,13 @@ def build_settings_page(app: "TakApp") -> ft.Control:
                     ft.Icon(p.icon, size=20, color=accent),
                     ft.Column([
                         ft.Row([
-                            ft.Text(p.name, size=TS_BODY_MD,
+                            ft.Text(p_disp(p.name), size=TS_BODY_MD,
                                     weight=ft.FontWeight.W_600),
-                            ft.Text(f"{len(p.tools())} tools",
+                            ft.Text(_t("{n} tools", n=len(p.tools())),
                                     size=TS_LABEL_SM,
                                     color=ft.Colors.ON_SURFACE_VARIANT),
                         ], spacing=8),
-                        ft.Text(p.description[:96] + ("…" if len(p.description) > 96 else ""),
+                        ft.Text(_t_slice(p_disp_desc(p.name, p.description), 96),
                                 size=TS_LABEL_SM, max_lines=2,
                                 overflow=ft.TextOverflow.ELLIPSIS,
                                 color=ft.Colors.ON_SURFACE_VARIANT),
@@ -10694,7 +10939,7 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     def _on_sys():
         prefs.system_prompt = (sys_field.value or "").strip() or DEFAULT_SYSTEM_PROMPT
         app.store.save_prefs()
-        toast(page, "System prompt saved")
+        toast(page, _t("System prompt saved"))
 
     reset_sys = ft.TextButton(content=ft.Text(_t("Reset to default")),
                               on_click=lambda e: _reset_sys())
@@ -11023,15 +11268,15 @@ def build_settings_page(app: "TakApp") -> ft.Control:
         others = [x for x in allu.values() if x.model != cur and x.requests_used]
 
         def _reset_usage():
-            confirm_dialog(page, "Reset usage counters?",
-                           "The device-local counts are cleared. Groq's server-side "
-                           "limits are unaffected.",
-                           danger=False, yes_text="Reset",
+            confirm_dialog(page, _t("Reset usage counters?"),
+                           _t("The device-local counts are cleared. Groq's "
+                              "server-side limits are unaffected."),
+                           danger=False, yes_text=_t("Reset"),
                            on_yes=lambda: _do_reset_usage())
 
         def _do_reset_usage():
             app.store.usage.save_all({})
-            toast(page, "Usage counters reset")
+            toast(page, _t("Usage counters reset"))
             app.rebuild_current_view()
 
         kids: list = [
@@ -11174,9 +11419,9 @@ def build_studio_page(app: "TakApp") -> ft.Control:
         def _validate(_e=None):
             plug, err = _studio_exec(app.studio_code or "", "tak_studio_check")
             if plug is None:
-                toast(page, "Not valid yet: " + err, error=True)
+                toast(page, _t("Not valid yet: {ex}", ex=err), error=True)
             else:
-                toast(page, "Valid — " + plug.name + " with "
+                toast(page, _t("Valid — {name} with {n} tools", name=plug.name, n=len(plug.tools()))
                       + str(len(plug.tools())) + " tool(s)")
 
         kids = [
@@ -11459,7 +11704,7 @@ def build_studio_page(app: "TakApp") -> ft.Control:
         try:
             src = _studio_generate_code(d)
         except Exception as ex:  # noqa: BLE001
-            toast(page, "Can't generate code yet: " + str(ex), error=True)
+            toast(page, _t("Can't generate code yet: {ex}", ex=str(ex)), error=True)
             return
         code = ft.TextField(value=src, multiline=True, min_lines=14,
                             max_lines=22, read_only=True,
@@ -11467,7 +11712,7 @@ def build_studio_page(app: "TakApp") -> ft.Control:
 
         async def _copy(_e=None):
             await copy_text(page, src)
-            toast(page, "Copied the plugin source")
+            toast(page, _t("Copied the plugin source"))
 
         dlg = ft.AlertDialog(
             title=ft.Text(_t("Generated Python code"),
@@ -12444,7 +12689,7 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
 
     def _clear_queues():
         n = widget_clear_all_queues(app)
-        toast(page, f"Cleared {n} queued message{'s' if n != 1 else ''}")
+        toast(page, _t("Cleared {n} queued messages", n=n))
         _rend()
 
     queue_card = card(
@@ -12633,11 +12878,11 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
     async def _send(_e=None) -> None:
         text = (prompt_field.value or "").strip()
         if not target_id or target is None:
-            toast(page, "Pick a chat first", error=True)
+            toast(page, _t("Pick a chat first"), error=True)
             _pick_chat()
             return
         if not text:
-            toast(page, "Write a message first")
+            toast(page, _t("Write a message first"))
             return
         if not app.prefs.api_key:
             await app.show_key_dialog()
@@ -12783,7 +13028,7 @@ def build_widgets_page(app: "TakApp") -> ft.Control:
                     ft.IconButton(icon=ft.Icons.REFRESH,
                                   tooltip=_t("Refresh widgets"),
                                   on_click=lambda e: (
-                                      _rend(), toast(page, "Refreshed"))),
+                                      _rend(), toast(page, _t("Refreshed")))),
                 ],
             ),
             list_view,
@@ -13004,7 +13249,7 @@ class TakApp:
             vals = {k: (f.value or "").strip() for k, f in fields.items()}
             pm.set_secrets(pid, vals)
             _close()
-            toast(page, f"{p.name} settings saved")
+            toast(page, _t("{name} settings saved", name=p.name))
 
         tool_rows = []
         for t in p.tools():
@@ -13020,13 +13265,13 @@ class TakApp:
             ft.Row([
                 ft.Icon(p.icon, size=20, color=ACCENT if self.dark else ACCENT_DARK),
                 ft.Column([
-                    ft.Text(p.name, size=18, weight=ft.FontWeight.W_700),
-                    ft.Text(f"v{p.version} · {p.author}", size=TS_LABEL_SM,
+                    ft.Text(p_disp(p.name), size=18, weight=ft.FontWeight.W_700),
+                    ft.Text(_t("v{v} · {a}", v=p.version, a=p.author), size=TS_LABEL_SM,
                             color=ft.Colors.ON_SURFACE_VARIANT),
                 ], spacing=1, expand=True),
                 enable,
             ], spacing=12),
-            ft.Text(p.description, size=TS_BODY_SM,
+            ft.Text(p_disp_desc(p.name, p.description), size=TS_BODY_SM,
                     color=ft.Colors.ON_SURFACE_VARIANT),
         ]
         if fields:
@@ -13126,9 +13371,8 @@ class TakApp:
         self.plugins.set_enabled(pid, bool(d.get("enabled", True)))
         self.studio_pid = pid
         n = len(d.get("tools") or [])
-        toast(self.page, "Installed '" + plug.name + "' (" + str(n)
-              + " tool" + ("s" if n != 1 else "")
-              + ") — try it in a chat")
+        toast(self.page, _t("Installed {name} ({n} tools) — try it in a chat",
+                            name=p_disp(plug.name), n=n))
         self.view = "settings"
         self._render()
 
@@ -13181,9 +13425,9 @@ class TakApp:
                 pass
             self.view = "settings"
             self._render()
-            toast(page, "Deleted plugin '" + pid + "'")
+            toast(page, _t("Deleted plugin {pid}", pid=pid))
 
-        confirm_dialog(page, "Delete '" + pid + "'?",
+        confirm_dialog(page, _t("Delete plugin {pid}?", pid=pid),
                        "The plugin file is removed from this device. "
                        "Chats that used its tools keep their history.",
                        on_yes=_really, yes_text="Delete", danger=True)
@@ -13234,7 +13478,7 @@ class TakApp:
             chat = (self.chat_screen.chat if self.chat_screen is not None
                     else (all_chats[0] if all_chats else None))
         if chat is None:
-            toast(page, "Create a chat first", error=True)
+            toast(page, _t("Create a chat first"), error=True)
             return
 
         # ------------------------------------------------ state
@@ -13428,20 +13672,20 @@ class TakApp:
         async def _save():
             text = (msg_field.value or "").strip()[:MAX_INPUT_CHARS]
             if not text:
-                toast(page, "Message is empty", error=True)
+                toast(page, _t("Message is empty"), error=True)
                 return
             kind_cur = next(iter(kind_seg.selected))
             at = _parse_at()
             if at is None:
-                toast(page, "Pick a valid date and time", error=True)
+                toast(page, _t("Pick a valid date and time"), error=True)
                 return
             try:
                 interval = max(1, int((interval_field.value or "1").strip() or "1"))
             except ValueError:
                 interval = 1
             if kind_cur == "once" and at <= time.time() + 5:
-                toast(page, "Pick a time in the future — schedules run in "
-                            "your local time", error=True)
+                toast(page, _t("Pick a time in the future — schedules run in "
+                            "your local time"), error=True)
                 return
             wd = weekday if kind_cur == "weekly" else -1
             _next_label = fmt_next_run(at)
@@ -13466,28 +13710,28 @@ class TakApp:
             self.store.upsert_schedule(sch)
             write_widget_state(self, force=True)   # v1.11: widget snapshot
             self.scheduler.start()      # in case it isn't ticking yet
-            toast(page, ("Updated ✓ " if is_edit else "Scheduled ✓ ")
-                  + fmt_next_run(sch.next_run()))
+            toast(page, _t("Updated ✓ {when}" if is_edit else "Scheduled ✓ {when}",
+                        when=fmt_next_run(sch.next_run())))
             self.rebuild_current_view()
             _close()
 
         dlg = ft.AlertDialog(
             title=ft.Row([
                 ft.Icon(ft.Icons.SCHEDULE_SEND, color=accent, size=22),
-                ft.Text(_t("Edit schedule") if is_edit else "Schedule message",
+                ft.Text(_t("Edit schedule") if is_edit else _t("Schedule message"),
                         weight=ft.FontWeight.W_700),
             ], spacing=8),
             content=ft.Column([
                 chat_dd, msg_field, kind_seg,
                 date_time_row,
-                ft.Text(f"Runs in your local time ({time.tzname[0]})",
+                ft.Text(_t("Runs in your local time ({tz})", tz=(time.tzname[0] or "")),
                         size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT),
                 wd_container,
                 interval_field, info,
             ], spacing=12, tight=True, scroll=ft.ScrollMode.AUTO),
             actions=[
                 ft.TextButton(content=ft.Text(_t("Cancel")), on_click=lambda e: _close()),
-                ft.FilledButton(content=ft.Text(_t("Save") if is_edit else "Schedule"),
+                ft.FilledButton(content=ft.Text(_t("Save") if is_edit else _t("Schedule")),
                                 style=ft.ButtonStyle(bgcolor=accent,
                                                      color=ft.Colors.WHITE),
                                 on_click=lambda e: _save()),
@@ -13617,7 +13861,7 @@ class TakApp:
         try:
             payload = self.store.export_backup().encode("utf-8")
         except Exception as ex:  # noqa: BLE001
-            toast(page, f"Export failed: {ex}", error=True)
+            toast(page, _t("Export failed: {ex}", ex=ex), error=True)
             return
         fname = f"takgroq-backup-{time.strftime('%Y%m%d-%H%M%S')}.json"
         fp = getattr(page, "_tak_fp", None)
@@ -13638,15 +13882,15 @@ class TakApp:
                                        allowed_extensions=["json"],
                                        src_bytes=payload)
             if saved:
-                toast(page, f"Backup saved: {saved}")
+                toast(page, _t("Backup saved: {path}", path=saved))
             else:
                 # user cancelled OR platform refused the bytes API — offer
                 # the clipboard so the data is never lost
                 await copy_text(page, self.store.export_backup())
-                toast(page, "Backup copied to clipboard (picker unavailable)")
+                toast(page, _t("Backup copied to clipboard (picker unavailable)"))
         except Exception as ex:  # noqa: BLE001
             await copy_text(page, self.store.export_backup())
-            toast(page, "Backup copied to clipboard (picker unavailable)")
+            toast(page, _t("Backup copied to clipboard (picker unavailable)"))
 
     async def backup_import_ui(self, *, merge: bool = True) -> None:
         """Pick a takgroq-backup-*.json and restore it (merge or wipe)."""
@@ -13674,7 +13918,7 @@ class TakApp:
                 data = Path(files[0].path).read_bytes()
             doc = json.loads((data or b"{}").decode("utf-8", "replace"))
         except Exception as ex:  # noqa: BLE001
-            toast(page, f"Could not read the backup file: {ex}", error=True)
+            toast(page, _t("Could not read the backup file: {ex}", ex=ex), error=True)
             return
         try:
             counts = self.store.import_backup(doc, mode="merge" if merge else "overwrite")
@@ -13682,12 +13926,13 @@ class TakApp:
             toast(page, str(ex), error=True)
             return
         except Exception as ex:  # noqa: BLE001
-            toast(page, f"Import failed: {ex}", error=True)
+            toast(page, _t("Import failed: {ex}", ex=ex), error=True)
             return
         self.store.prefs = self.store.load_prefs()
         self.prefs = self.store.prefs
-        toast(page, f"Imported ✓ {counts['chats']} chats ({counts['messages']} messages), "
-                    f"{counts['folders']} folders, {counts['schedules']} schedules")
+        toast(page, _t("Imported ✓ {c} chats ({m} messages), {f} folders, {s} schedules",
+                c=counts['chats'], m=counts['messages'],
+                f=counts['folders'], s=counts['schedules']))
         self.rebuild_current_view()
 
     # ------------------------------------------------------------ model picker
@@ -13730,12 +13975,12 @@ class TakApp:
                     self.store.save_chat(self.chat_screen.chat)
                     self.store.save_prefs()
                     _close()
-                    toast(page, f"Model for this chat: {mid}")
+                    toast(page, _t("Model for this chat: {mid}", mid=mid))
                 else:
                     self.prefs.model = mid
                     self.store.save_prefs()
                     _close()
-                    toast(page, f"Default model: {mid}")
+                    toast(page, _t("Default model: {mid}", mid=mid))
                 self.rebuild_current_view()
 
             def _star(_e=None):
@@ -14128,9 +14373,10 @@ class TakApp:
                     self.chat_screen.open_templates()
 
             def _clear():
-                confirm_dialog(self.page, "Clear messages?",
-                               "All messages in this chat are removed (the chat itself stays).",
-                               yes_text="Clear", on_yes=lambda: _do_clear())
+                confirm_dialog(self.page, _t("Clear messages?"),
+                               _t("All messages in this chat are removed "
+                                  "(the chat itself stays)."),
+                               yes_text=_t("Clear"), on_yes=lambda: _do_clear())
 
             def _do_clear():
                 chat.messages = []
