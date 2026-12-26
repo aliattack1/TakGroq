@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.12.1"
+APP_VERSION = "1.12.2"
 APP_PACKAGE = "com.takgroq.takgroq"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -331,6 +331,28 @@ I18N_FA: dict = {
     "Chat workspace files": "پرونده‌های فضای کاری گفت‌وگو",
     "Workspace files": "پرونده‌های فضای کاری",
     "Allow {name} to run?": "اجازهٔ اجرای {name}؟",
+    # ---- API/TTS error messages (v1.12.2)
+    "Invalid API key. Check it in Settings — console.groq.com/keys.":
+        "کلید API نامعتبر است. آن را در تنظیمات بررسی کنید — console.groq.com/keys",
+    "Groq needs you to accept the TTS model license once: open console.groq.com "
+    "→ Playground → pick the TTS model → agree. Then tap the speaker again.":
+        "گروک می‌خواهد مجوز مدل TTS را یک بار بپذیرید: در console.groq.com وارد "
+        "Playground شوید، مدل TTS را انتخاب و موافقت کنید. سپس دوباره دکمهٔ "
+        "بلندگو را بزنید.",
+    "Groq refused the request (403). The key may lack access to this model, or "
+    "your network/region is blocked.":
+        "گروک درخواست را رد کرد (۴۰۳). ممکن است کلید به این مدل دسترسی نداشته "
+        "باشد یا شبکه/منطقهٔ شما مسدود باشد.",
+    "Model not found — it may be deprecated. Pick another model.":
+        "مدل پیدا نشد — ممکن است منسوخ شده باشد. مدل دیگری انتخاب کنید.",
+    "Rate limit reached. Wait a moment or pick a smaller model.":
+        "به محدودیت نرخ رسیده‌اید. کمی صبر کنید یا مدل کوچک‌تری انتخاب کنید.",
+    "Groq server error — try again in a moment.":
+        "خطای سرور گروک — کمی بعد دوباره امتحان کنید.",
+    "Groq returned an empty model list.": "گروک فهرست مدل‌های خالی برگرداند.",
+    "Nothing to speak.": "چیزی برای خواندن نیست.",
+    "Stopped.": "متوقف شد.",
+    "Request failed (HTTP {status}).": "درخواست ناموفق بود (HTTP {status}).",
     "Schedule message": "زمان‌بندی پیام",
     "Schedule": "زمان‌بندی",
     "Runs in your local time ({tz})": "بر اساس ساعت محلی شما اجرا می‌شود ({tz})",
@@ -1799,7 +1821,7 @@ def _friendly_error(status: int, body: str,
     except (ValueError, TypeError):
         msg = body[:300]
     if status == 401:
-        return GroqError("Invalid API key. Check it in Settings — console.groq.com/keys.", "auth")
+        return GroqError(_t("Invalid API key. Check it in Settings — console.groq.com/keys."), "auth")
     if status == 403:
         low = msg.lower()
         # TTS models are gated behind a license agreement the ORG must
@@ -1807,13 +1829,13 @@ def _friendly_error(status: int, body: str,
         # license) — point the user there instead of a raw 403.
         if "license" in low or "agree" in low or "terms" in low:
             return GroqError(
-                "Groq needs you to accept the TTS model license once: open "
-                "console.groq.com → Playground → pick the TTS model → agree. "
-                "Then tap the speaker again.", "license")
-        return GroqError("Groq refused the request (403). The key may lack access to this "
-                         "model, or your network/region is blocked.", "auth")
+                _t("Groq needs you to accept the TTS model license once: open "
+                   "console.groq.com → Playground → pick the TTS model → "
+                   "agree. Then tap the speaker again."), "license")
+        return GroqError(_t("Groq refused the request (403). The key may lack access to "
+                            "this model, or your network/region is blocked."), "auth")
     if status == 404:
-        return GroqError("Model not found — it may be deprecated. Pick another model.", "error")
+        return GroqError(_t("Model not found — it may be deprecated. Pick another model."), "error")
     if status == 429:
         # how long until the limit resets? Groq reports it in the error JSON
         # (error.retry_after, seconds) and/or response headers.
@@ -1829,11 +1851,11 @@ def _friendly_error(status: int, body: str,
         if wait is None and headers:
             wait = _parse_reset_seconds(headers.get("x-ratelimit-reset-requests")
                                         or headers.get("x-ratelimit-reset-tokens"))
-        return GroqError("Rate limit reached. Wait a moment or pick a smaller "
-                         "model.", "rate", retry_after=wait)
+        return GroqError(_t("Rate limit reached. Wait a moment or pick a smaller "
+                            "model."), "rate", retry_after=wait)
     if status >= 500:
-        return GroqError("Groq server error — try again in a moment.", "error")
-    return GroqError(msg or f"Request failed (HTTP {status}).", "error")
+        return GroqError(_t("Groq server error — try again in a moment."), "error")
+    return GroqError(msg or _t("Request failed (HTTP {status}).", status=status), "error")
 
 
 async def groq_list_models(api_key: str, base_url: str = GROQ_BASE) -> list[tuple[str, str]]:
@@ -1857,7 +1879,7 @@ async def groq_list_models(api_key: str, base_url: str = GROQ_BASE) -> list[tupl
     data = obj.get("data", []) if isinstance(obj, dict) else []
     out = [(str(m.get("id", "")), str(m.get("description", "") or "")) for m in data if m.get("id")]
     if not out:
-        raise GroqError("Groq returned an empty model list.", "error")
+        raise GroqError(_t("Groq returned an empty model list."), "error")
     return out
 
 
@@ -1870,7 +1892,7 @@ async def groq_tts_speech(api_key: str, text: str, *, voice: str = DEFAULT_TTS_V
     bytes. Raises GroqError('rate'|'auth'|'network'|'error') on failure."""
     text = (text or "").strip()[:TTS_MAX_CHARS]
     if not text:
-        raise GroqError("Nothing to speak.", "error")
+        raise GroqError(_t("Nothing to speak."), "error")
     url = (base_url or GROQ_BASE).rstrip("/") + "/audio/speech"
     body = json.dumps({"model": model, "input": text, "voice": voice,
                        "response_format": "wav",
@@ -2172,7 +2194,7 @@ async def groq_stream_chat(
         raise
     finally:
         if aborted:
-            raise GroqError("Stopped.", "aborted")
+            raise GroqError(_t("Stopped."), "aborted")
 
 
 # ================================================== reply completion engine
@@ -8056,6 +8078,14 @@ def p_disp_desc(name: str, desc: str) -> str:
     return PLUGIN_DESC_FA.get(name, desc) if is_fa() else desc
 
 
+def _dlg_width(page, preferred: int) -> int:
+    """v1.12.2: fixed dialog widths (420px!) overflowed narrow phones."""
+    try:
+        return max(240, min(preferred, int(page.width or preferred) - 56))
+    except Exception:  # noqa: BLE001
+        return preferred
+
+
 def _t_slice(text: str, n: int) -> str:
     """Ellipsize AFTER translation (the old code sliced the English then
     showed a mixed line in fa)."""
@@ -8733,8 +8763,8 @@ class ChatScreen:
     def _sync_jump_badge(self) -> None:
         """Reflect the unread count on the jump pill (0 → no badge)."""
         n = getattr(self, "_new_while_away", 0)
-        badge = (ft.Badge(label=ft.Text(_t("+{n}", n=n)), size=9,
-                          color=ft.Colors.ON_SECONDARY,
+        badge = (ft.Badge(label=ft.Text(_t("+{n}", n=n), size=9,
+                                       color=ft.Colors.ON_SECONDARY),
                           bgcolor=ACCENT if self.dark else ACCENT_DARK)
                  if n > 0 else None)
         if self.jump_btn.badge != badge:
@@ -9534,11 +9564,13 @@ class ChatScreen:
             modal=True,
             title=ft.Text(_t("Allow {name} to run?", name=p_disp(plugin.name)), size=18,
                           weight=ft.FontWeight.W_700),
-            content=ft.Container(width=320, content=ft.Column([
+            content=ft.Container(width=_dlg_width(self.page, 320), content=ft.Column([
                 ft.Text(f"{tool.name}", size=TS_BODY_MD,
-                        weight=ft.FontWeight.W_600),
+                        weight=ft.FontWeight.W_600, max_lines=2,
+                        overflow=ft.TextOverflow.ELLIPSIS),
                 ft.Text(preview, size=TS_LABEL_SM,
-                        font_family="monospace", selectable=True,
+                        font_family="monospace", selectable=True, max_lines=10,
+                        overflow=ft.TextOverflow.ELLIPSIS,
                         color=ft.Colors.ON_SURFACE_VARIANT),
             ], spacing=8, tight=True)),
             actions=[
@@ -9605,7 +9637,8 @@ class ChatScreen:
             dlg = ft.AlertDialog(
                 title=ft.Text(f.name, size=16, weight=ft.FontWeight.W_700),
                 content=ft.Container(
-                    width=340, height=420,
+                    width=_dlg_width(page, 340),
+                    height=min(420, int((page.height or 700) * 0.6)),
                     content=ft.Column([
                         body_view,
                     ], spacing=8, scroll=ft.ScrollMode.AUTO)),
@@ -10483,8 +10516,6 @@ def build_chats_page(app: "TakApp") -> ft.Control:
         title=ft.Text(APP_NAME, weight=ft.FontWeight.W_700, size=TS_TITLE_LG),
         bgcolor=ft.Colors.SURFACE,
         actions=[
-            ft.IconButton(icon=ft.Icons.DASHBOARD, tooltip=_t("Widgets"),
-                          on_click=lambda e: app.open_widgets()),
             ft.IconButton(icon=ft.Icons.SEARCH, tooltip=_t("Search chats"),
                           on_click=lambda e: _focus_search()),
             ft.IconButton(icon=ft.Icons.SCHEDULE_SEND, tooltip=_t("Scheduled messages"),
@@ -11534,7 +11565,7 @@ def build_studio_page(app: "TakApp") -> ft.Control:
             title=ft.Text(_t("Test — ") + str(t.get("name") or "tool"),
                           weight=ft.FontWeight.W_600),
             content=ft.Container(
-                width=360,
+                width=_dlg_width(app.page, 360),
                 content=ft.Column(fields + [result], spacing=10, tight=True,
                                   scroll=ft.ScrollMode.AUTO)),
             actions=[
@@ -11718,7 +11749,7 @@ def build_studio_page(app: "TakApp") -> ft.Control:
             title=ft.Text(_t("Generated Python code"),
                           weight=ft.FontWeight.W_600),
             content=ft.Container(
-                width=420,
+                width=_dlg_width(app.page, 420),
                 content=ft.Column([code], tight=True,
                                   scroll=ft.ScrollMode.AUTO)),
             actions=[
@@ -12461,12 +12492,13 @@ def check_widget_nav(app) -> None:
         f.unlink(missing_ok=True)
         if not nav:
             return
+        # v1.12.2: the in-app widgets dashboard is gone — home-screen
+        # widget taps just open the app (schedules tap still routes there).
         if nav == "schedules":
             app.open_schedules()
         else:
-            if nav == "quick":
-                app.quick_focus = True
-            app.open_widgets()
+            app.view = "chats"
+            app._render()
     except Exception:  # noqa: BLE001
         pass
 
@@ -12528,515 +12560,6 @@ async def widget_send_prompt(app, chat_id: str, text: str) -> str:
         write_widget_state(app)               # v1.11: widget snapshot
 
 
-# ================================================================== widgets
-def build_widgets_page(app: "TakApp") -> ft.Control:
-    """v1.10 Widgets dashboard: queue, schedules, limits, quick prompt and
-    overall status — everything the app is doing, at a glance."""
-    page = app.page
-    dark = app.dark
-    accent = ACCENT if dark else ACCENT_DARK
-    queue_rows = widget_queue_stats(app)
-    sched_rows = widget_schedule_stats(app, 3)
-    lim = widget_limits_stats(app)
-    st = widget_status_stats(app)
-
-    def card(*controls) -> ft.Container:
-        return ft.Container(
-            content=ft.Column(list(controls), spacing=12),
-            padding=ft.Padding.all(16),
-            bgcolor=ft.Colors.SURFACE_CONTAINER if dark else ft.Colors.SURFACE_CONTAINER_LOW,
-            border_radius=R_CARD,
-        )
-
-    def section(icon: str, title: str, *controls) -> ft.Column:
-        return ft.Column([
-            ft.Row([
-                ft.Icon(icon, size=14, color=accent),
-                ft.Text(_t(title).upper(), size=TS_LABEL_SM,
-                        weight=ft.FontWeight.W_700, color=accent),
-            ], spacing=6),
-            *controls,
-        ], spacing=8)
-
-    def _rend():
-        app._render()
-
-    def _chip(text: str, color) -> ft.Container:
-        return ft.Container(
-            content=ft.Text(text, size=TS_LABEL_SM, weight=ft.FontWeight.W_700,
-                            color=color),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-            bgcolor=ft.Colors.with_opacity(0.12, color),
-            border_radius=R_FULL,
-        )
-
-    def _oneline(text: str, n: int = 90) -> str:
-        line = " ".join(str(text or "").split())
-        return line[:n] + ("…" if len(line) > n else "")
-
-    def _empty(icon: str, text: str) -> ft.Row:
-        return ft.Row([
-            ft.Icon(icon, size=18, color=ft.Colors.ON_SURFACE_VARIANT),
-            ft.Text(text, size=TS_BODY_MD, expand=True,
-                    color=ft.Colors.ON_SURFACE_VARIANT),
-        ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
-
-    # ================================================== 1 · status widget
-    def _tile(icon: str, value: str, label: str,
-              flex: int = 1) -> ft.Container:
-        return ft.Container(
-            expand=flex,
-            padding=ft.Padding.all(12),
-            bgcolor=(ft.Colors.SURFACE_CONTAINER_HIGH if dark
-                     else ft.Colors.SURFACE_CONTAINER),
-            border_radius=R_FIELD,
-            content=ft.Column([
-                ft.Row([
-                    ft.Icon(icon, size=15, color=accent),
-                    ft.Text(value, size=TS_TITLE_SM, weight=ft.FontWeight.W_700,
-                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-                            expand=True),
-                ], spacing=6),
-                ft.Text(label.upper(), size=TS_LABEL_SM,
-                        color=ft.Colors.with_opacity(0.75,
-                                                     ft.Colors.ON_SURFACE),
-                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-            ], spacing=4, tight=True),
-        )
-
-    ok_color = ft.Colors.ERROR if st["attention"] else ft.Colors.SECONDARY
-    status_card = card(
-        ft.Row([
-            ft.Icon(ft.Icons.WARNING_ROUNDED if st["attention"]
-                    else ft.Icons.CHECK_CIRCLE_ROUNDED,
-                    size=26, color=ok_color),
-            ft.Column([
-                ft.Text(_t("Needs attention") if st["attention"] else _t("All good"),
-                        size=TS_TITLE_MD, weight=ft.FontWeight.W_700),
-                ft.Text(("Add your API key in Settings"
-                         if st["attention"]
-                         else ("Reply streaming now" if st["streaming"]
-                               else _t("Idle — ready when you are"))),
-                        size=TS_BODY_SM,
-                        color=ft.Colors.ON_SURFACE_VARIANT),
-            ], spacing=2, expand=True),
-        ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-        ft.Row([
-            _tile(ft.Icons.SMART_TOY_OUTLINED, st["model"], "Model", flex=2),
-            _tile(ft.Icons.FORUM_OUTLINED, str(st["chats"]), "Chats"),
-        ], spacing=8),
-        ft.Row([
-            _tile(ft.Icons.EXTENSION, str(st["plugins_on"]), "Plugins on"),
-            _tile(ft.Icons.INBOX_OUTLINED, str(st["queue_total"]), "Waiting"),
-        ], spacing=8),
-        ft.Row([
-            _tile(ft.Icons.SCHEDULE_SEND, st["next_schedule"] or "None",
-                  "Next run"),
-            _tile(ft.Icons.SPEED, st["limits_synced"], "Limits"),
-        ], spacing=8),
-    )
-
-    # ================================================== 2 · queue widget
-    queue_kids: list = []
-    q_total = sum(r["count"] for r in queue_rows)
-    if queue_rows:
-        for r in queue_rows[:4]:
-            queue_kids.append(ft.Container(
-                content=ft.Row([
-                    ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=20,
-                            color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Column([
-                        ft.Row([
-                            ft.Text(r["title"], size=TS_BODY_MD,
-                                    weight=ft.FontWeight.W_600,
-                                    max_lines=1, expand=True,
-                                    overflow=ft.TextOverflow.ELLIPSIS),
-                            _chip(str(r["count"]),
-                                  ft.Colors.SECONDARY if r["count"] < 5
-                                  else accent),
-                        ], spacing=8),
-                        ft.Text(_oneline(r["preview"], 72), size=TS_BODY_SM,
-                                max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-                                color=ft.Colors.ON_SURFACE_VARIANT),
-                    ], spacing=2, expand=True),
-                    ft.Icon(ft.Icons.CHEVRON_RIGHT, size=18,
-                            color=ft.Colors.ON_SURFACE_VARIANT),
-                ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                ink=True, border_radius=R_FIELD,
-                on_click=lambda e, cid=r["chat_id"]:
-                asyncio.ensure_future(app.open_chat_by_id(cid)),
-                padding=ft.Padding.symmetric(vertical=4, horizontal=6),
-            ))
-        queue_kids.append(ft.Row([
-            ft.Text(f"{q_total} waiting across {len(queue_rows)} "
-                    f"chat{'s' if len(queue_rows) != 1 else ''}",
-                    size=TS_BODY_SM, expand=True,
-                    color=ft.Colors.ON_SURFACE_VARIANT),
-            ft.TextButton(
-                content=ft.Text(_t("Clear all"), color=ft.Colors.ERROR),
-                on_click=lambda e: confirm_dialog(
-                    page, "Clear every queued message?",
-                    f"{q_total} waiting message{'s' if q_total != 1 else ''} "
-                    "will be removed from all chats. Already-sent history "
-                    "is kept.",
-                    on_yes=lambda: _clear_queues(), danger=True)),
-        ], spacing=8))
-    else:
-        queue_kids.append(_empty(
-            ft.Icons.INBOX_OUTLINED,
-            _t("Nothing waiting — messages sent while a reply streams "
-               "pile up here.")))
-
-    def _clear_queues():
-        n = widget_clear_all_queues(app)
-        toast(page, _t("Cleared {n} queued messages", n=n))
-        _rend()
-
-    queue_card = card(
-        ft.Row([
-            ft.Icon(ft.Icons.INBOX, size=20, color=accent),
-            ft.Text(_t("Queued messages"), size=TS_TITLE_SM,
-                    weight=ft.FontWeight.W_700, expand=True),
-            _chip(str(q_total), accent) if q_total else None,
-        ], spacing=8),
-        *queue_kids,
-    )
-
-    # ================================================== 3 · schedules widget
-    KIND_LABEL = {"once": _t("Once"), "daily": _t("Daily"), "weekly": _t("Weekly")}
-    sched_kids: list = []
-    if sched_rows:
-        for r in sched_rows:
-            sch = r["schedule"]
-            sched_kids.append(ft.Container(
-                content=ft.Row([
-                    ft.Icon(ft.Icons.SCHEDULE_SEND, size=20, color=accent),
-                    ft.Column([
-                        ft.Text(_oneline(sch.message, 60), size=TS_BODY_MD,
-                                weight=ft.FontWeight.W_600, max_lines=1,
-                                overflow=ft.TextOverflow.ELLIPSIS),
-                        ft.Text(f"{r['title']} · {r['when']}",
-                                size=TS_BODY_SM,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                                max_lines=1,
-                                overflow=ft.TextOverflow.ELLIPSIS),
-                    ], spacing=2, expand=True),
-                    _chip(KIND_LABEL.get(sch.kind, sch.kind),
-                          ft.Colors.SECONDARY),
-                ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                ink=True, border_radius=R_FIELD,
-                on_click=lambda e: app.open_schedules(),
-                padding=ft.Padding.symmetric(vertical=4, horizontal=6),
-            ))
-        sched_kids.append(ft.Row([
-            ft.Text(_t("{k} shown · tap to manage", k=len(sched_rows)),
-                    size=TS_BODY_SM, expand=True,
-                    color=ft.Colors.ON_SURFACE_VARIANT),
-            ft.TextButton(content=ft.Text(_t("All schedules")),
-                          on_click=lambda e: app.open_schedules()),
-        ], spacing=8))
-    else:
-        sched_kids.append(_empty(
-            ft.Icons.SCHEDULE_SEND,
-            "No scheduled messages — set one and it fires on time."))
-        sched_kids.append(ft.Row([
-            ft.OutlinedButton(
-                content=ft.Text(_t("Schedule a message")),
-                icon=ft.Icons.ADD,
-                style=ft.ButtonStyle(
-                    shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
-                on_click=lambda e: app.open_schedules()),
-        ]))
-    sched_card = card(
-        ft.Row([
-            ft.Icon(ft.Icons.SCHEDULE, size=20, color=accent),
-            ft.Text(_t("Scheduled messages"), size=TS_TITLE_SM,
-                    weight=ft.FontWeight.W_700, expand=True),
-            _chip(str(len(sched_rows)), accent) if sched_rows else None,
-        ], spacing=8),
-        *sched_kids,
-    )
-
-    # ================================================== 4 · limits widget
-    def _bar(label: str, used: int, limit: int, remaining: int,
-             reset: float, icon: str) -> ft.Column:
-        frac = (used / limit) if limit else 0.0
-        frac = max(0.0, min(1.0, frac))
-        color = (ft.Colors.ERROR if frac > 0.9
-                 else ft.Colors.SECONDARY if frac > 0.6 else accent)
-        reset_txt = (" · resets " + fmt_next_run(reset)) if reset else ""
-        return ft.Column([
-            ft.Row([
-                ft.Icon(icon, size=15, color=color),
-                ft.Text(label, size=TS_BODY_MD, expand=True),
-                ft.Text(f"{used:,} / {limit:,}{reset_txt}", size=TS_BODY_SM,
-                        color=ft.Colors.ON_SURFACE_VARIANT),
-            ], spacing=8),
-            ft.ProgressBar(value=frac, color=color, bar_height=6,
-                           bgcolor=ft.Colors.with_opacity(
-                               0.12, ft.Colors.OUTLINE),
-                           border_radius=3),
-        ], spacing=6)
-
-    lim_kids: list = []
-    if lim["has_window"]:
-        req_used = max(0, lim["req_limit"] - lim["req_remaining"])
-        tok_used = max(0, lim["tok_limit"] - lim["tok_remaining"])
-        lim_kids.append(_bar("Requests (current window)", req_used,
-                             lim["req_limit"], lim["req_remaining"],
-                             lim["req_reset"], ft.Icons.SEND_OUTLINED))
-        if lim["tok_limit"]:
-            lim_kids.append(_bar("Tokens (current window)", tok_used,
-                                 lim["tok_limit"], lim["tok_remaining"],
-                                 lim["tok_reset"], ft.Icons.DATA_USAGE))
-        lim_kids.append(ft.Text(
-            f"From Groq's rate-limit headers on your last reply — "
-            f"approximate, plan-dependent.",
-            size=TS_LABEL_SM, color=ft.Colors.ON_SURFACE_VARIANT))
-    else:
-        lim_kids.append(_empty(
-            ft.Icons.SPEED,
-            _t("Limits appear after your next reply — Groq reports them "
-               "per response.")))
-    lim_card = card(
-        ft.Row([
-            ft.Icon(ft.Icons.SPEED, size=20, color=accent),
-            ft.Text(_t("Usage & limits"), size=TS_TITLE_SM,
-                    weight=ft.FontWeight.W_700, expand=True),
-            ft.Text(lim["model"], size=TS_BODY_SM, max_lines=1,
-                    color=ft.Colors.ON_SURFACE_VARIANT),
-        ], spacing=8),
-        *lim_kids,
-    )
-
-    # ================================================== 5 · quick prompt
-    all_chats = app.store.list_chats()
-    target_id = app.prefs.widget_target_chat
-    target = next((c for c in all_chats if c.id == target_id), None)
-
-    feedback = ft.Text("", size=TS_BODY_SM)
-
-    prompt_field = ft.TextField(
-        label=_t("Message to send"), value="", dense=True, filled=True,
-        border_radius=R_FIELD, multiline=True, min_lines=1, max_lines=4,
-        hint_text=_t("Runs the model without opening the chat"),
-        on_submit=lambda e: asyncio.ensure_future(_send()))
-
-    def _pick_chat() -> None:
-        rows = []
-        for c in all_chats[:60]:
-            rows.append(ft.Container(
-                content=ft.Row([
-                    ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=20,
-                            color=accent),
-                    ft.Column([
-                        ft.Text(c.title or _t("New chat"), size=TS_BODY_MD,
-                                weight=ft.FontWeight.W_600, max_lines=1,
-                                overflow=ft.TextOverflow.ELLIPSIS),
-                        ft.Text(time.strftime("%d %b · %H:%M",
-                                              time.localtime(c.updated)),
-                                size=TS_LABEL_SM,
-                                color=ft.Colors.ON_SURFACE_VARIANT),
-                    ], spacing=2, expand=True),
-                    ft.Icon(ft.Icons.CHECK_ROUNDED, size=18, color=accent,
-                            visible=bool(c.id == target_id)),
-                ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                ink=True, border_radius=R_FIELD,
-                on_click=lambda e, cid=c.id: _set_target(cid),
-                padding=ft.Padding.symmetric(vertical=6, horizontal=6),
-            ))
-        if not all_chats:
-            rows.append(_empty(ft.Icons.FORUM_OUTLINED,
-                               "No chats yet — start one first."))
-        sheet = ft.BottomSheet(
-            ft.Container(
-                padding=ft.Padding.all(16),
-                content=ft.Column([
-                    _sheet_grabber(),
-                    ft.Text(_t("Send prompts to…"), size=TS_TITLE_MD,
-                            weight=ft.FontWeight.W_700),
-                    ft.Container(height=6),
-                    ft.Column(rows, spacing=4, tight=True,
-                              scroll=ft.ScrollMode.AUTO, expand=True),
-                ], spacing=0, tight=True),
-                height=460,
-            ),
-            show_drag_handle=True,
-            on_dismiss=lambda e: None,
-        )
-        page.show_dialog(sheet)
-
-    def _set_target(cid: str) -> None:
-        app.prefs.widget_target_chat = cid
-        app.store.save_prefs()
-        try:
-            page.pop_dialog()
-        except Exception:  # noqa: BLE001
-            pass
-        _rend()
-
-    async def _send(_e=None) -> None:
-        text = (prompt_field.value or "").strip()
-        if not target_id or target is None:
-            toast(page, _t("Pick a chat first"), error=True)
-            _pick_chat()
-            return
-        if not text:
-            toast(page, _t("Write a message first"))
-            return
-        if not app.prefs.api_key:
-            await app.show_key_dialog()
-            return
-        send_btn.disabled = True
-        feedback.value = "Sending…"
-        feedback.color = ft.Colors.ON_SURFACE_VARIANT
-        try:
-            page.update()
-        except Exception:  # noqa: BLE001
-            pass
-        res = await widget_send_prompt(app, target_id, text)
-        send_btn.disabled = False
-        if res == "sent":
-            prompt_field.value = ""
-            feedback.value = _t("Sent — the reply is in {name}",
-                                name=(target.title or _t("the chat")))
-            feedback.color = ft.Colors.SECONDARY
-            haptic(page, "light")
-        elif res == "queued":
-            prompt_field.value = ""
-            feedback.value = ("Queued — that chat is busy; it fires when "
-                              "the stream ends")
-            feedback.color = ft.Colors.SECONDARY
-            haptic(page, "light")
-        elif res == "nokey":
-            feedback.value = "No API key set"
-            feedback.color = ft.Colors.ERROR
-        else:
-            feedback.value = "Couldn't send: " + res
-            feedback.color = ft.Colors.ERROR
-        try:
-            page.update()
-        except Exception:  # noqa: BLE001
-            pass
-        if res in ("sent", "queued"):
-            await asyncio.sleep(2.5)     # let the feedback land, then
-            _rend()                      # refresh the numbers
-
-    send_btn = ft.FilledButton(
-        content=ft.Text(_t("Send")), icon=ft.Icons.SEND,
-        expand=True,
-        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=R_FIELD)),
-        on_click=lambda e: asyncio.ensure_future(_send()),
-    )
-    prompt_card = card(
-        ft.Row([
-            ft.Icon(ft.Icons.BOLT, size=20, color=accent),
-            ft.Text(_t("Quick prompt"), size=TS_TITLE_SM,
-                    weight=ft.FontWeight.W_700, expand=True),
-            _chip(_t("widget"), accent),
-        ], spacing=8),
-        ft.Container(
-            content=ft.Row([
-                ft.Icon(ft.Icons.FORUM_OUTLINED, size=20, color=accent),
-                ft.Column([
-                    ft.Text(_t("SEND TO"), size=TS_LABEL_SM,
-                            color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text((target.title or "New chat") if target
-                            else _t("Choose a chat…"), size=TS_BODY_MD,
-                            weight=ft.FontWeight.W_600, max_lines=1,
-                            overflow=ft.TextOverflow.ELLIPSIS),
-                ], spacing=2, expand=True),
-                ft.Icon(ft.Icons.CHEVRON_RIGHT, size=18,
-                        color=ft.Colors.ON_SURFACE_VARIANT),
-            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            ink=True, border_radius=R_FIELD,
-            on_click=lambda e: _pick_chat(),
-            padding=ft.Padding.symmetric(vertical=4, horizontal=6),
-        ),
-        prompt_field,
-        send_btn,
-        feedback,
-    )
-
-    # native-widget banner: this page configures & previews what the
-    # launcher widgets show (they read <data>/widgets.json)
-    hs_banner = card(
-        ft.Row([
-            ft.Icon(ft.Icons.SMARTPHONE, size=20, color=accent),
-            ft.Column([
-                ft.Text(_t("Home-screen widgets"), size=TS_TITLE_SM,
-                        weight=ft.FontWeight.W_700),
-                ft.Column([
-                    ft.Text(_t("Long-press your home screen → Widgets → TakGroq."),
-                            size=TS_BODY_SM,
-                            color=ft.Colors.with_opacity(0.85,
-                                                         ft.Colors.ON_SURFACE)),
-                    ft.Text(_t("5 widgets: Status · Queue · Scheduled · Limits · Quick prompt. Refresh: 30 min, app open, or tap.")
-,                            size=TS_BODY_SM,
-                            color=ft.Colors.ON_SURFACE_VARIANT),
-                ], spacing=3),
-            ], spacing=3, expand=True),
-        ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-    )
-
-    kids = [
-        section(ft.Icons.SMARTPHONE, "Native widgets", hs_banner),
-        section(ft.Icons.DASHBOARD, "Status", status_card),
-        section(ft.Icons.INBOX, "Queued messages", queue_card),
-        section(ft.Icons.SCHEDULE, "Scheduled messages", sched_card),
-        section(ft.Icons.SPEED, "Limits", lim_card),
-        section(ft.Icons.BOLT, "Quick prompt", prompt_card),
-        ft.Container(height=8),
-    ]
-    # v1.11.1: eager Column, not ListView — the page is bounded (banner +
-    # 5 cards + quick prompt); lazy ListViews left below-fold cards
-    # unmaterialized in web canvaskit and broke scroll-to-quick-prompt.
-    # (Column has no padding param in flet 1.1 — the Container provides it.)
-    scroll_col = ft.Column(kids, spacing=12, expand=True,
-                           scroll=ft.ScrollMode.AUTO)
-    list_view = ft.Container(
-        expand=True,
-        padding=ft.Padding.symmetric(vertical=16, horizontal=16),
-        content=scroll_col,
-    )
-
-    # a Quick-prompt widget tap wants the composer ready: scroll it into
-    # view (the card sits at the list's end) and focus it — after the
-    # page has actually mounted
-    if getattr(app, "quick_focus", False):
-        app.quick_focus = False
-
-        async def _focus_quick() -> None:
-            try:
-                await asyncio.sleep(0.05)     # mount
-                await scroll_col.scroll_to(offset=-1, duration=1)
-                await prompt_field.focus()
-            except Exception:  # noqa: BLE001
-                pass
-        asyncio.ensure_future(_focus_quick())
-
-    return ft.SafeArea(
-        expand=True,
-        content=ft.Column([
-            ft.AppBar(
-                leading=ft.IconButton(
-                icon=ft.Icons.ARROW_BACK, tooltip=_t("Back"),
-                                      on_click=lambda e: app.back()),
-                title=ft.Text(_t("Widgets"), weight=ft.FontWeight.W_600),
-                center_title=True, bgcolor=ft.Colors.SURFACE,
-                actions=[
-                    ft.IconButton(icon=ft.Icons.REFRESH,
-                                  tooltip=_t("Refresh widgets"),
-                                  on_click=lambda e: (
-                                      _rend(), toast(page, _t("Refreshed")))),
-                ],
-            ),
-            list_view,
-        ], spacing=0, expand=True),
-    )
-
-
-# ---------------------------------------------------------------- app shell
 class TakApp:
     def __init__(self, page: ft.Page):
         self.page = page
@@ -13126,7 +12649,7 @@ class TakApp:
     def _on_resize(self, e) -> None:
         """Viewport crossed the wide-column threshold → relayout."""
         if self.view in ("chats", "chat", "settings", "schedules",
-                        "search", "studio", "widgets"):
+                        "search", "studio"):
             try:
                 self._render()
             except Exception:  # noqa: BLE001
@@ -13154,7 +12677,7 @@ class TakApp:
         except Exception:  # noqa: BLE001
             pass
         # re-render open chat too: bubbles embed theme-aware code-block styles
-        if self.chat_screen is not None and not self.streaming:
+        if self.chat_screen is not None and not self.chat_screen.streaming:
             self.chat_screen.dark = self.dark
 
     def _on_brightness(self) -> None:
@@ -13438,7 +12961,7 @@ class TakApp:
             modal=True,
             title=ft.Text(_t("Can't save yet"), weight=ft.FontWeight.W_600),
             content=ft.Container(
-                width=340,
+                width=_dlg_width(page, 340),
                 content=ft.Column([
                     ft.Text(e, size=TS_BODY_MD,
                             color=ft.Colors.ON_SURFACE_VARIANT)
@@ -13451,11 +12974,6 @@ class TakApp:
 
     def open_schedules(self) -> None:
         self.view = "schedules"
-        self._render()
-
-    def open_widgets(self) -> None:
-        """v1.10: the widgets dashboard."""
-        self.view = "widgets"
         self._render()
 
     # ------------------------------------------------------------ schedule dialog
@@ -13763,10 +13281,7 @@ class TakApp:
             pass
 
     def back(self) -> None:
-        if self.view == "widgets":
-            self.view = "chats"
-            self._render()
-        elif self.view == "studio":
+        if self.view == "studio":
             self.view = "settings"
             self._render()
         elif self.view == "settings":
@@ -14194,8 +13709,6 @@ class TakApp:
             self.page.add(self._wrap_wide(build_settings_page(self)))
         elif self.view == "schedules":
             self.page.add(self._wrap_wide(build_schedules_page(self)))
-        elif self.view == "widgets":
-            self.page.add(self._wrap_wide(build_widgets_page(self)))
         elif self.view == "studio" and self.studio_def is not None:
             self.page.add(self._wrap_wide(build_studio_page(self)))
         elif self.view == "search":
@@ -14499,5 +14012,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
 

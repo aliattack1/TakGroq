@@ -38,7 +38,7 @@ app = make_app(page, "fa")
 app.page.platform_brightness = ft.Brightness.LIGHT
 try:
     for builder in (m.build_chats_page, m.build_settings_page,
-                    m.build_schedules_page, m.build_widgets_page,
+                    m.build_schedules_page,
                     m.build_search_page, m.build_onboarding,
                     m.build_language_page):
         builder(app)
@@ -74,7 +74,7 @@ app.store.save_schedules([sch])
 DIGIT_OK = re.compile(r"^(?![\s\S]*[a-wyzA-WYZ])[^\n]*$")  # lenient: check only digits
 ascii_digits = []
 for builder in (m.build_chats_page, m.build_schedules_page,
-                m.build_widgets_page, m.build_search_page):
+                m.build_search_page):
     for s in texts_of(builder(app)):
         for seg in re.findall(r"[^\s]*[0-9][^\s]*", s):
             if re.fullmatch(r"(llama|gpt|oss|qwen|deepseek|gemma|kimi)[\w.\-/]*|"

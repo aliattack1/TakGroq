@@ -174,18 +174,12 @@ def test_check_widget_nav_routing():
     m.check_widget_nav(app)
     assert app.view == "schedules" and not nav.exists()
 
-    _set("quick")
-    m.check_widget_nav(app)
-    assert app.view == "widgets" and app.quick_focus is True
-    app.quick_focus = False
-
-    _set("status")
-    m.check_widget_nav(app)
-    assert app.view == "widgets" and not app.quick_focus
-
-    _set("queue")
-    m.check_widget_nav(app)
-    assert app.view == "widgets"
+    # v1.12.2: the in-app widgets dashboard is gone — every other widget
+    # tap (quick prompt, status, queue) just opens the app at the chats list.
+    for open_ in ("quick", "status", "queue"):
+        _set(open_)
+        m.check_widget_nav(app)
+        assert app.view == "chats"
 
     # missing / invalid file: no routing, no crash
     app.view = "chats"

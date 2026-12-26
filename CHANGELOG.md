@@ -1,3 +1,25 @@
+## v1.12.2 — bug fixes from the field
+
+- **Fixed the language-switch crash** — switching English/فارسی with a chat
+  open raised "'TakApp' object has no attribute 'streaming'"; the guard now
+  reads the chat screen's own flag. Regression-tested.
+- **Fixed the unread-jump badge crash** — ft.Badge has no `size` kwarg in
+  flet 1.1.4; the size moved onto the label text. Regression-tested.
+- **TTS/API errors now speak Persian** — all nine Groq client messages
+  (bad key, 403, model gone, rate limit, server error, empty list,
+  nothing-to-speak, stopped, generic HTTP) go through the translation
+  funnel, including the TTS license-acceptance guidance.
+- **Removed the in-app widgets dashboard** — home-screen widgets are the
+  whole story now: their engine, payload and quick-prompt send stay, the
+  app-bar entry and the dashboard page are gone; widget taps open the app
+  (the schedules widget still routes to its page).
+- **Dialogs fit the screen again** — the plugin permission, workspace file
+  preview, tool test, generated-code and studio-error dialogs had fixed
+  widths up to 420px; they now cap to the viewport, and long monospace
+  tool-argument previews are line-capped instead of overflowing.
+
+163 tests green (2 new regressions), i18n completeness and msgpack checks
+green, in-app widgets page removed from all three checkers.
 ## v1.12.1 — Persian polish (۳۰ round UI/UX QA)
 
 Thirty QA cycles over the Persian UI, each finding fixed and verified:

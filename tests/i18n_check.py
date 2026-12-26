@@ -231,7 +231,6 @@ def build_all(lang):
         "search": lambda: m.build_search_page(app),
         "schedules": lambda: m.build_schedules_page(app),
         "settings": lambda: m.build_settings_page(app),
-        "widgets": lambda: m.build_widgets_page(app),
         "chat": _chat_root,
     }
     for name, fn in builders.items():
@@ -259,7 +258,6 @@ def build_all_empty(lang):
         "chats-empty": lambda: m.build_chats_page(app),
         "schedules-empty": lambda: m.build_schedules_page(app),
         "search-empty": lambda: m.build_search_page(app),
-        "widgets-empty": lambda: m.build_widgets_page(app),
     }
     for name, fn in builders.items():
         strings = []

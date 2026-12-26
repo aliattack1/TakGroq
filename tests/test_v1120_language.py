@@ -164,3 +164,34 @@ def test_vazirmatn_assets_exist():
     for w in ("Regular", "Bold"):
         f = Path(APP).parent / "assets" / "fonts" / f"Vazirmatn-{w}.ttf"
         assert f.exists() and f.stat().st_size > 50000, f"missing {w}"
+
+
+def test_language_switch_with_open_chat_v1122():
+    """v1.12.2 regression: switching language with a chat open crashed
+    ('TakApp' has no attribute 'streaming' in apply_theme)."""
+    page = FakePage()
+    app = make_app(page)
+    chat = m.Chat(id="c1", title="t", created=1.0, updated=1.0, messages=[])
+    app.store.save_chat(chat)
+    cs = m.ChatScreen(app, chat)
+    app.chat_screen = cs          # open chat → old code hit self.streaming
+    app.set_language("fa")
+    assert app.page.rtl is True
+    app.set_language("en")
+    assert app.page.rtl is False
+
+
+def test_jump_badge_no_size_kwarg_v1122():
+    """v1.12.2 regression: ft.Badge(size=9) raised TypeError — the size
+    belongs on the label Text."""
+    page = FakePage()
+    app = make_app(page)
+    chat = m.Chat(id="c1", title="t", created=1.0, updated=1.0, messages=[])
+    app.store.save_chat(chat)
+    cs = m.ChatScreen(app, chat)
+    cs._new_while_away = 3
+    cs._sync_jump_badge()         # must not raise; builds a Badge
+    assert cs.jump_btn.badge is not None
+    cs._new_while_away = 0
+    cs._sync_jump_badge()
+    assert cs.jump_btn.badge is None
