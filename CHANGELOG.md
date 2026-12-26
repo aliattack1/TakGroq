@@ -1,3 +1,22 @@
+## v1.12.3 — TTS actually works now
+
+- **Fixed the TTS failure itself** — the app was sending the open-source
+  Orpheus 3B voice names (tara, leah, dan…) to Groq's HOSTED
+  orpheus-v1-english, which only accepts autumn, diana, hannah, austin,
+  daniel and troy. So even after accepting the one-time license in the
+  Groq console, speech kept failing. Voices are now correct per model,
+  and stale saved voices migrate on load (dan → daniel, others → autumn).
+- **Model picker in Settings → Voice** — Orpheus English and Orpheus
+  Arabic (Saudi, voices fahad/sultan/lulwa/noura); the voice list follows
+  the chosen model so an invalid pair can't be built.
+- **The license dialog deep-links the exact model** — it now opens
+  console.groq.com/playground?model=<the TTS model> instead of the bare
+  playground, so the one-time agreement is one tap away.
+- **Leaner request** — `speed` is only sent when it isn't the API
+  default; the mock API now mirrors Groq's model/voice validation and
+  the org-terms 403 so this path stays covered by tests.
+
+170 tests green (7 new TTS tests), i18n / msgpack / cycle checks green.
 ## v1.12.2 — bug fixes from the field
 
 - **Fixed the language-switch crash** — switching English/فارسی with a chat

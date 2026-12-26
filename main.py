@@ -22,7 +22,7 @@ except Exception:  # noqa: BLE001
     _HAS_FLET_AUDIO = False
 
 APP_NAME = "TakGroq"
-APP_VERSION = "1.12.2"
+APP_VERSION = "1.12.3"
 APP_PACKAGE = "com.takgroq.takgroq"
 
 # ------------------------------------------------------------ Groq endpoints
@@ -534,12 +534,38 @@ I18N_FA: dict = {
 # back to playai-tts only if the org still allowlists it.
 TTS_MODELS: list[tuple[str, str]] = [
     ("canopylabs/orpheus-v1-english", "Orpheus — English"),
+    ("canopylabs/orpheus-arabic-saudi", "Orpheus — Arabic (Saudi)"),
 ]
-# v1.11: playai-tts (the old fallback) was shut down by Groq on Dec 31,
-# 2025 — only Canopy Labs' Orpheus models remain on /audio/speech.
-TTS_VOICES = ["tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe"]
+# v1.12.3: playai-tts was shut down Dec 31 2025, and Groq's HOSTED Orpheus
+# serves different voices than the open-source Orpheus 3B (tara, leah, …).
+# English: autumn (default), diana, hannah, austin, daniel, troy.
+# Arabic: fahad (default), sultan, lulwa, noura. (Groq docs / jambonz)
+TTS_MODEL_VOICES: dict[str, list[str]] = {
+    "canopylabs/orpheus-v1-english":
+        ["autumn", "diana", "hannah", "austin", "daniel", "troy"],
+    "canopylabs/orpheus-arabic-saudi":
+        ["fahad", "sultan", "lulwa", "noura"],
+}
+# v1.11→v1.12.3 migration: old playai / open-source-Orpheus voice names
+_TTS_LEGACY_VOICE = {"tara": "autumn", "leah": "autumn", "jess": "autumn",
+                     "leo": "autumn", "dan": "daniel", "mia": "autumn",
+                     "zac": "autumn", "zoe": "autumn",
+                     "alloy": "autumn"}
 DEFAULT_TTS_MODEL = TTS_MODELS[0][0]
-DEFAULT_TTS_VOICE = "tara"
+DEFAULT_TTS_VOICE = TTS_MODEL_VOICES[DEFAULT_TTS_MODEL][0]
+
+
+def tts_voices_for(model: str) -> list[str]:
+    """Valid voices for a TTS model (empty list for unknown models)."""
+    return TTS_MODEL_VOICES.get(model, [])
+
+
+def tts_license_url(model: str) -> str:
+    """Deep link to THIS model's playground page, where Groq puts the
+    one-time model agreement (403/license errors)."""
+    from urllib.parse import quote
+    return ("https://console.groq.com/playground?model=" +
+            quote(model or DEFAULT_TTS_MODEL, safe=""))
 TTS_TIMEOUT = 60          # speech synthesis is quick but not instant
 TTS_MAX_CHARS = 4000     # keep requests inside Groq's TTS input limits
 
@@ -833,6 +859,7 @@ class Prefs:
     code_line_numbers: bool = CODE_LINE_NUMBERS_DEFAULT
     code_wrap: bool = CODE_WRAP_DEFAULT
     tts_enabled: bool = True
+    tts_model: str = DEFAULT_TTS_MODEL
     tts_voice: str = DEFAULT_TTS_VOICE
     tts_speed: float = 1.0
     favorite_models: list[str] = field(default_factory=list)
@@ -872,9 +899,15 @@ class Prefs:
         p.code_line_numbers = bool(d.get("code_line_numbers", CODE_LINE_NUMBERS_DEFAULT))
         p.code_wrap = bool(d.get("code_wrap", CODE_WRAP_DEFAULT))
         p.tts_enabled = bool(d.get("tts_enabled", True))
+        p.tts_model = str(d.get("tts_model") or DEFAULT_TTS_MODEL)
+        if p.tts_model not in TTS_MODEL_VOICES:   # unknown/deprecated model
+            p.tts_model = DEFAULT_TTS_MODEL
+        # v1.12.3: migrate the old (playai / Orpheus-3B) voice names, then
+        # keep the voice valid for the chosen model.
         p.tts_voice = str(d.get("tts_voice") or DEFAULT_TTS_VOICE)
-        if p.tts_voice not in TTS_VOICES:
-            p.tts_voice = DEFAULT_TTS_VOICE
+        p.tts_voice = _TTS_LEGACY_VOICE.get(p.tts_voice, p.tts_voice)
+        if p.tts_voice not in TTS_MODEL_VOICES[p.tts_model]:
+            p.tts_voice = TTS_MODEL_VOICES[p.tts_model][0]
         try:
             p.tts_speed = min(4.0, max(0.25, float(d.get("tts_speed") or 1.0)))
         except (TypeError, ValueError):
@@ -1894,9 +1927,12 @@ async def groq_tts_speech(api_key: str, text: str, *, voice: str = DEFAULT_TTS_V
     if not text:
         raise GroqError(_t("Nothing to speak."), "error")
     url = (base_url or GROQ_BASE).rstrip("/") + "/audio/speech"
-    body = json.dumps({"model": model, "input": text, "voice": voice,
-                       "response_format": "wav",
-                       "speed": min(4.0, max(0.25, float(speed or 1.0)))}).encode("utf-8")
+    _speed = min(4.0, max(0.25, float(speed or 1.0)))
+    payload = {"model": model, "input": text, "voice": voice,
+               "response_format": "wav"}
+    if _speed != 1.0:            # 1.0 is the API default — don't send it
+        payload["speed"] = _speed
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -7746,6 +7782,8 @@ async def speak_text(page: ft.Page, prefs: "Prefs", text: str) -> None:
     try:
         wav = await groq_tts_speech(prefs.api_key, text,
                                     voice=prefs.tts_voice,
+                                    model=getattr(prefs, "tts_model",
+                                                  DEFAULT_TTS_MODEL),
                                     speed=prefs.tts_speed,
                                     base_url=prefs.base_url or GROQ_BASE)
         audio = Audio(src=wav, autoplay=True)
@@ -7754,19 +7792,22 @@ async def speak_text(page: ft.Page, prefs: "Prefs", text: str) -> None:
         page._tak_audio = audio
     except GroqError as ex:
         if getattr(ex, "kind", "") == "license":
-            _license_dialog(page, ex.message)
+            _license_dialog(page, ex.message,
+                            model=getattr(prefs, "tts_model",
+                                          DEFAULT_TTS_MODEL))
         else:
             toast(page, _t("TTS failed: {ex}", ex=ex.message), error=True)
     except Exception as ex:  # noqa: BLE001
         toast(page, _t("TTS failed: {ex}", ex=ex), error=True)
 
 
-async def _tts_license_dialog(page: ft.Page, message: str) -> None:
-    """TTS 403/license: explain + take the user straight to the Groq
-    console where the one-time model agreement lives."""
+async def _tts_license_dialog(page: ft.Page, message: str,
+                              model: str = DEFAULT_TTS_MODEL) -> None:
+    """TTS 403/license: explain + take the user straight to THIS model's
+    playground page, where Groq puts the one-time agreement."""
     def _open():
         asyncio.ensure_future(
-            open_url(page, "https://console.groq.com/playground"))
+            open_url(page, tts_license_url(model)))
     page.show_dialog(ft.AlertDialog(
         modal=True,
         title=ft.Text(_t("One-time TTS license")),
@@ -7787,8 +7828,9 @@ async def _tts_license_dialog(page: ft.Page, message: str) -> None:
             pass
 
 
-def _license_dialog(page: ft.Page, message: str) -> None:
-    asyncio.ensure_future(_tts_license_dialog(page, message))
+def _license_dialog(page: ft.Page, message: str,
+                  model: str = DEFAULT_TTS_MODEL) -> None:
+    asyncio.ensure_future(_tts_license_dialog(page, message, model))
 
 
 def _get_launcher(page: ft.Page) -> ft.UrlLauncher:
@@ -11088,16 +11130,41 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     )
 
     # ---- Voice (v1.3): read replies aloud with the SAME Groq key
+    def _model_dd() -> ft.Dropdown:
+        return ft.Dropdown(
+            label=_t("Model"), value=prefs.tts_model, filled=True, dense=True,
+            border_radius=R_FIELD,
+            options=[ft.DropdownOption(key=m, text=label)
+                     for m, label in TTS_MODELS],
+            on_select=lambda e: _on_model(e),
+        )
+
+    def _on_model(e):
+        prefs.tts_model = e.control.value or DEFAULT_TTS_MODEL
+        if prefs.tts_model not in TTS_MODEL_VOICES:
+            prefs.tts_model = DEFAULT_TTS_MODEL
+        # a voice from the other model's list would be rejected — snap to
+        # the new model's default voice
+        if prefs.tts_voice not in TTS_MODEL_VOICES[prefs.tts_model]:
+            prefs.tts_voice = TTS_MODEL_VOICES[prefs.tts_model][0]
+        app.store.save_prefs()
+        app.rebuild_current_view()
+
     def _voice_dd() -> ft.Dropdown:
         return ft.Dropdown(
             label=_t("Voice"), value=prefs.tts_voice, filled=True, dense=True,
             border_radius=R_FIELD,
-            options=[ft.DropdownOption(key=v, text=v.capitalize()) for v in TTS_VOICES],
+            options=[ft.DropdownOption(key=v, text=v.capitalize())
+                     for v in TTS_MODEL_VOICES.get(prefs.tts_model,
+                                                    [DEFAULT_TTS_VOICE])],
             on_select=lambda e: _on_voice(e),
         )
 
     def _on_voice(e):
         prefs.tts_voice = e.control.value or DEFAULT_TTS_VOICE
+        if prefs.tts_voice not in TTS_MODEL_VOICES.get(
+                prefs.tts_model, [prefs.tts_voice]):
+            prefs.tts_voice = DEFAULT_TTS_VOICE
         app.store.save_prefs()
 
     tts_enabled_switch = ft.Switch(value=prefs.tts_enabled, active_color=accent,
@@ -11127,7 +11194,8 @@ def build_settings_page(app: "TakApp") -> ft.Control:
     voice_dd = _voice_dd()
     voice_card = card(
         ft.Row([ft.Text(_t("Read replies aloud"), size=14, expand=True), tts_enabled_switch]),
-        *([voice_dd,
+        *([_model_dd(),
+           voice_dd,
            ft.Row([ft.Text(_t("Speed"), size=14), ft.Container(expand=True), speed_val]),
            speed_slider,
            ft.Text(_tts_note, size=11, color=ft.Colors.ON_SURFACE_VARIANT)]

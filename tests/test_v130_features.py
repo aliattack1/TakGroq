@@ -491,7 +491,8 @@ def test_prefs_v13_fields_tolerant():
     p = m.Prefs.from_dict({})
     assert p.font_size == "medium" and p.code_line_numbers is True
     assert p.code_wrap is False and p.tts_enabled is True
-    assert p.tts_voice == "tara" and abs(p.tts_speed - 1.0) < 1e-9
+    # v1.12.3: hosted-Orpheus default voice (was "tara" before the fix)
+    assert p.tts_voice == "autumn" and abs(p.tts_speed - 1.0) < 1e-9
     assert p.favorite_models == [] and p.auto_title is True
     assert abs(p.overdue_expire_hours - 24.0) < 1e-9
     assert p.drafts == {}
@@ -501,14 +502,14 @@ def test_prefs_v13_fields_tolerant():
                             "tts_speed": "fast", "overdue_expire_hours": None,
                             "favorite_models": "nope", "drafts": [("a", 1)]})
     assert p2.font_size == "medium"
-    assert p2.tts_voice == "tara"
+    assert p2.tts_voice == "autumn"   # v1.12.3 default voice
     assert abs(p2.tts_speed - 1.0) < 1e-9
     assert abs(p2.overdue_expire_hours - 24.0) < 1e-9
     assert p2.favorite_models == []
     assert p2.drafts == {}
 
     # round-trip through JSON like Store does
-    p3 = m.Prefs.from_dict({"font_size": "large", "tts_voice": "zoe",
+    p3 = m.Prefs.from_dict({"font_size": "large", "tts_voice": "troy",
                             "tts_speed": 1.5, "code_line_numbers": False,
                             "code_wrap": True, "favorite_models": ["m1"],
                             "drafts": {"chat1": "draft text"},
@@ -516,7 +517,9 @@ def test_prefs_v13_fields_tolerant():
     import dataclasses
     js = json.dumps(dataclasses.asdict(p3))
     p4 = m.Prefs.from_dict(json.loads(js))
-    assert p4.font_size == "large" and p4.tts_voice == "zoe"
+    assert p4.font_size == "large" and p4.tts_voice == "troy"
+    # legacy voices migrate instead of surviving (v1.12.3)
+    assert m.Prefs.from_dict({"tts_voice": "zoe"}).tts_voice == "autumn"
     assert abs(p4.tts_speed - 1.5) < 1e-9
     assert p4.code_line_numbers is False and p4.code_wrap is True
     assert p4.favorite_models == ["m1"]
